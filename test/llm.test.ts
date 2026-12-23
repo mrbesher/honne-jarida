@@ -87,10 +87,13 @@ test("income mode rejects expense results", async () => {
   }
 });
 
-test("converts foreign income and preserves the original amount", async () => {
+test("converts foreign income via Frankfurter v2 and preserves the original amount", async () => {
   const originalFetch = globalThis.fetch;
+  const urls: string[] = [];
   globalThis.fetch = async url => {
-    if (String(url).includes("huggingface.co")) return completion([{
+    const href = String(url);
+    urls.push(href);
+    if (href.includes("huggingface.co")) return completion([{
       kind: "income",
       date: "2026-07-20",
       amount: 100,
@@ -98,7 +101,7 @@ test("converts foreign income and preserves the original amount", async () => {
       source: "Freelance",
       note: "Project payment",
     }]);
-    return new Response(JSON.stringify({ rates: { EUR: 0.85 } }), {
+    return new Response(JSON.stringify([{ date: "2026-07-20", base: "USD", quote: "EUR", rate: 0.85 }]), {
       status: 200,
       headers: { "Content-Type": "application/json" },
     });
@@ -111,6 +114,125 @@ test("converts foreign income and preserves the original amount", async () => {
       source: "Freelance",
       note: "Project payment (100.00 USD)",
     }]);
+    assert.equal(urls[1], "https://api.frankfurter.dev/v2/rates?base=USD&quotes=EUR&date=2026-07-20");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("uses latest endpoints for today and falls back from Frankfurter v2 to HexaRate", async () => {
+  const originalFetch = globalThis.fetch;
+  const urls: string[] = [];
+  globalThis.fetch = async url => {
+    const href = String(url);
+    urls.push(href);
+    if (href.includes("huggingface.co")) return completion([{
+      kind: "expense",
+      date: "2026-12-23",
+      amount: 100,
+      currency: "SAR",
+      category: "Eating Out",
+      subcategory: "Cafe",
+      source: null,
+      note: "Coffee",
+    }]);
+    if (href.includes("frankfurter.dev")) throw new Error("network error");
+    return new Response(JSON.stringify({ status_code: 200, data: { base: "SAR", target: "EUR", mid: 25, unit: 100 } }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+  try {
+    assert.deepEqual(await extract("token", null, "100 SAR coffee", "2026-12-23", "EUR"), [{
+      kind: "expense",
+      date: "2026-12-23",
+      amount_cents: 2500,
+      category: "Eating Out",
+      subcategory: "Cafe",
+      source: null,
+      note: "Coffee (100.00 SAR)",
+    }]);
+    assert.deepEqual(urls.slice(1), [
+      "https://api.frankfurter.dev/v2/rates?base=SAR&quotes=EUR",
+      "https://hexarate.paikama.co/api/rates/SAR/EUR/latest",
+    ]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("races fawazahmed0 mirrors when Frankfurter v2 and HexaRate fail", async () => {
+  const originalFetch = globalThis.fetch;
+  const urls: string[] = [];
+  let cdnSignal: AbortSignal | undefined;
+  globalThis.fetch = async (url, init) => {
+    const href = String(url);
+    urls.push(href);
+    if (href.includes("huggingface.co")) return completion([{
+      kind: "expense",
+      date: "2026-12-23",
+      amount: 40,
+      currency: "SAR",
+      category: "Eating Out",
+      subcategory: "Cafe",
+      source: null,
+      note: "Tea",
+    }]);
+    if (href.includes("frankfurter.dev")) return new Response("[]", { status: 200 });
+    if (href.includes("hexarate.paikama.co")) return new Response("err", { status: 503 });
+    if (href.includes("cdn.jsdelivr.net")) {
+      cdnSignal = init?.signal ?? undefined;
+      return new Response("missing", { status: 404 });
+    }
+    return new Response(JSON.stringify({ date: "2026-12-22", sar: { eur: 0.25 } }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+  try {
+    assert.deepEqual(await extract("token", null, "40 SAR tea", "2026-12-23", "EUR"), [{
+      kind: "expense",
+      date: "2026-12-23",
+      amount_cents: 1000,
+      category: "Eating Out",
+      subcategory: "Cafe",
+      source: null,
+      note: "Tea (40.00 SAR)",
+    }]);
+    assert.deepEqual(urls.slice(1, 3), [
+      "https://api.frankfurter.dev/v2/rates?base=SAR&quotes=EUR",
+      "https://hexarate.paikama.co/api/rates/SAR/EUR/latest",
+    ]);
+    assert.deepEqual(urls.slice(3).sort(), [
+      "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/sar.json",
+      "https://latest.currency-api.pages.dev/v1/currencies/sar.json",
+    ]);
+    assert.equal(cdnSignal?.aborted, true);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("throws when all FX providers fail", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async url => {
+    if (String(url).includes("huggingface.co")) return completion([{
+      kind: "expense",
+      date: "2026-12-20",
+      amount: 10,
+      currency: "SAR",
+      category: "Eating Out",
+      subcategory: "Cafe",
+      source: null,
+      note: "Tea",
+    }]);
+    return new Response("err", { status: 503 });
+  };
+  try {
+    await assert.rejects(
+      () => extract("token", null, "10 SAR tea", "2026-12-23", "EUR"),
+      /fx SAR->EUR \(2026-12-20\) unavailable/,
+    );
   } finally {
     globalThis.fetch = originalFetch;
   }

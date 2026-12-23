@@ -41,8 +41,10 @@ type ExtractMode = "mixed" | "income";
 
 const ROUTER = "https://router.huggingface.co/v1/chat/completions";
 const MODEL = "google/gemma-4-31B-it:deepinfra";
-const FX = "https://api.frankfurter.dev/v1";
-const FX_FALLBACK = "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api";
+const FX_FRANKFURTER = "https://api.frankfurter.dev/v2/rates";
+const FX_HEXARATE = "https://hexarate.paikama.co/api/rates";
+const FX_FAWAZ_CDN = "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api";
+const FX_TIMEOUT_MS = 2_500;
 
 const complete = async <T>(hfToken: string, body: object): Promise<T> => {
   const res = await fetch(ROUTER, {
@@ -118,18 +120,18 @@ export const extract = async (
   const valid = raws.filter((r): r is RawIncome | (RawExpense & { subcategory: string }) =>
     r.kind === "income" || r.subcategory !== null
   );
-  const rates = await resolveRates(valid, primaryCcy);
+  const rates = await resolveRates(valid, primaryCcy, today);
   return valid.map(r => toExtracted(r, primaryCcy, rates));
 };
 
 const rateKey = (ccy: string, date: string) => `${ccy}|${date}`;
 
 // One FX lookup per distinct (currency, date), not per expense: a 30-line bank list is one rate, not thirty.
-const resolveRates = async (raws: Raw[], primaryCcy: string): Promise<Map<string, number>> => {
+const resolveRates = async (raws: Raw[], primaryCcy: string, today: string): Promise<Map<string, number>> => {
   const keys = [...new Set(raws.map(r => rateKey(r.currency, r.date)))];
   const entries = await Promise.all(keys.map(async key => {
     const [ccy, date] = key.split("|");
-    return [key, await rate(ccy, date, primaryCcy)] as const;
+    return [key, await rate(ccy, date, primaryCcy, today)] as const;
   }));
   return new Map(entries);
 };
@@ -172,25 +174,77 @@ const toExtracted = (r: RawIncome | (RawExpense & { subcategory: string }), prim
   return { kind: "expense", date: r.date, amount_cents: cents, category: r.category, subcategory: r.subcategory, source: r.source, note };
 };
 
-const rate = async (ccy: string, date: string, primaryCcy: string): Promise<number> => {
-  if (ccy === primaryCcy) return 1;
-  const res = await fetch(`${FX}/${date}?from=${ccy}&to=${primaryCcy}`);
-  if (res.ok) {
-    const { rates } = await res.json() as { rates: Record<string, number> };
-    if (rates[primaryCcy]) return rates[primaryCcy];
+const positiveRate = (n: unknown): number | null =>
+  typeof n === "number" && Number.isFinite(n) && n > 0 ? n : null;
+
+const fetchJson = async (url: string, signal = AbortSignal.timeout(FX_TIMEOUT_MS)): Promise<unknown | null> => {
+  try {
+    const res = await fetch(url, { signal });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
   }
-  return fallbackRate(ccy, date, primaryCcy); // Frankfurter only covers 30 ECB currencies; this one has 340+ incl. SYP
 };
 
-// Date-keyed, so the SYP redenomination (100 old = 1 new, Jan 2026) is handled by whichever denomination was current on the receipt date.
-const fallbackRate = async (ccy: string, date: string, primaryCcy: string): Promise<number> => {
+// Primary: Frankfurter v2 (200+ currencies incl. SAR & redenominated SYP, keyless).
+const frankfurterRate = async (ccy: string, date: string, primaryCcy: string, today: string): Promise<number | null> => {
+  const query = date === today
+    ? `base=${ccy}&quotes=${primaryCcy}`
+    : `base=${ccy}&quotes=${primaryCcy}&date=${date}`;
+  const data = await fetchJson(`${FX_FRANKFURTER}?${query}`);
+  if (!Array.isArray(data)) return null;
+  const hit = data.find(
+    (x): x is { quote?: unknown; rate?: unknown } =>
+      !!x && typeof x === "object" && (x as { quote?: unknown }).quote === primaryCcy,
+  );
+  return positiveRate(hit?.rate);
+};
+
+// Fallback 1: HexaRate (keyless, supports historical dates + /latest for today).
+const hexarateRate = async (ccy: string, date: string, primaryCcy: string, today: string): Promise<number | null> => {
+  const tag = date === today ? "latest" : date;
+  const data = await fetchJson(`${FX_HEXARATE}/${ccy}/${primaryCcy}/${tag}`) as {
+    data?: { mid?: unknown; unit?: unknown };
+  } | null;
+  const mid = positiveRate(data?.data?.mid);
+  if (!mid) return null;
+  const unit = positiveRate(data?.data?.unit) ?? 1;
+  return mid / unit;
+};
+
+// Fallback 2: @fawazahmed0/currency-api (340+ currencies; race jsDelivr CDN and pages.dev mirror).
+const fawazRate = async (ccy: string, date: string, primaryCcy: string, today: string): Promise<number | null> => {
   const from = ccy.toLowerCase(), to = primaryCcy.toLowerCase();
-  const res = await fetch(`${FX_FALLBACK}@${date}/v1/currencies/${from}.json`);
-  if (!res.ok) throw new Error(`fx ${ccy} ${res.status}`);
-  const data = await res.json() as Record<string, Record<string, number>>;
-  const r = data[from]?.[to];
-  if (!r) throw new Error(`fx ${ccy}->${primaryCcy} missing`);
-  return r;
+  const tag = date === today ? "latest" : date;
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), FX_TIMEOUT_MS);
+  try {
+    return await Promise.any([
+      `${FX_FAWAZ_CDN}@${tag}/v1/currencies/${from}.json`,
+      `https://${tag}.currency-api.pages.dev/v1/currencies/${from}.json`,
+    ].map(async url => {
+      const data = await fetchJson(url, ac.signal) as Record<string, Record<string, unknown>> | null;
+      const r = positiveRate(data?.[from]?.[to]);
+      if (!r) throw new Error("missing");
+      return r;
+    }));
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+    ac.abort();
+  }
+};
+
+const rate = async (ccy: string, date: string, primaryCcy: string, today: string): Promise<number> => {
+  if (ccy === primaryCcy) return 1;
+  const r =
+    await frankfurterRate(ccy, date, primaryCcy, today) ??
+    await hexarateRate(ccy, date, primaryCcy, today) ??
+    await fawazRate(ccy, date, primaryCcy, today);
+  if (r !== null) return r;
+  throw new Error(`fx ${ccy}->${primaryCcy} (${date}) unavailable`);
 };
 
 const appendFx = (note: string, amount: number, ccy: string) => {
