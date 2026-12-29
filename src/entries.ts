@@ -1,13 +1,13 @@
 import * as db from "./db.ts";
 import * as tg from "./telegram.ts";
-import { balances, debtLabel, editDebt, paymentAccounts, personKey, resolveDebt, separateCredit, transferText, type DebtEvent } from "./debts.ts";
+import { balances, debtLabel, paymentAccounts, personKey, resolveDebt, separateCredit, transferText, type DebtEvent } from "./debts.ts";
 import { Clarify, currencyCode, money, parseCents, signedMoney } from "./money.ts";
 import { rate } from "./fx.ts";
 import type { Extracted, Income } from "./extract.ts";
 import { CATEGORIES, TAXONOMY, canonicalCategory, canonicalSubcategory, type Category } from "./taxonomy.ts";
-import { isIsoDate } from "./time.ts";
+import { editSummary, planEdit } from "./edits.ts";
 
-type Bot = { DB: D1Database; TG_TOKEN: string };
+type Bot = { DB: D1Database; TG_TOKEN: string; HF_TOKEN: string };
 type Button = { text: string; callback_data: string };
 const button = (text: string, callback_data: string) => ({ text, callback_data });
 const keyboard = (buttons: Button[], width: number) => ({
@@ -101,8 +101,11 @@ export const showEntries = async (env: Bot, user: db.User, chat: number, rows: d
   return prompt(env, chat, text, entryKeyboard(e, !!e.duplicate_id));
 };
 
+type Review = { type: "review"; before: db.Entry; after: db.Entry };
+
 type Choice = { names: string[] } & (
   | { type: "entry"; items: Extracted[]; index: number }
+  | { type: "target"; keys: string[]; args: string[] }
   | { type: "history" }
   | { type: "question"; question: string; name: string }
 );
@@ -110,7 +113,7 @@ type Choice = { names: string[] } & (
 export const offerChoice = async (env: Bot, user: db.User, chat: number, update: number, choice: Choice) => {
   const item = choice.type === "entry" ? choice.items[choice.index] : undefined;
   const income = item?.kind === "income";
-  let text = "Which person?";
+  let text = choice.type === "target" ? "Which entry should I edit?" : "Which person?";
   if (income) {
     const paid = item.original ?? { amount_cents: item.amount_cents, currency: user.currency };
     text = `${money(paid.amount_cents, paid.currency)} from ${item.source} · Repayment or income?`;
@@ -134,7 +137,21 @@ export const choose = async (env: Bot, user: db.User, chat: number, message: num
   if (!pending) throw new Clarify("This choice is no longer available.");
   await Promise.allSettled([db.dropPrompt(env.DB, chat, message), tg.deleteMessage(env.TG_TOKEN, chat, message)]);
   if (key === "cancel") return;
-  const choice: Choice = JSON.parse(pending.payload);
+  const choice: Choice | Review = JSON.parse(pending.payload);
+  if (choice.type === "review") {
+    if (key === "keep") return;
+    if (key !== "revert") throw new Clarify("Invalid selection.");
+    const restore = db.changeEntry(env.DB, user.id, choice.after, choice.before);
+    if (!await restore.first()) throw new Clarify("Couldn’t revert. Check for a newer edit or repayment in /last.");
+    await tg.sendMessage(env.TG_TOKEN, chat, `Reverted · ${code(choice.before)}`);
+    return;
+  }
+  if (choice.type === "target") {
+    const selected = choice.keys[Number(key)];
+    if (!selected) throw new Clarify("Invalid selection.");
+    await edit(env, user, chat, pending.update_id, [selected, ...choice.args]);
+    return;
+  }
   const person = choice.names[Number(key)];
   if (key === "income" && choice.type === "entry" && choice.items[choice.index].kind === "income") {
     return save(env, user, chat, pending.update_id, choice.items, today, choice.index + 1);
@@ -192,30 +209,55 @@ export const storeEntries = async (env: Bot, user: db.User, chat: number, update
   }
 };
 
-export const edit = async (env: Bot, user: db.User, chat: number, args: string[]) => {
-  const [key, field, ...rest] = args;
+const changedEntry = () => new Clarify("Nothing changed. Check for newer edits or repayments in /last.");
+
+export const edit = async (env: Bot, user: db.User, chat: number, update: number, args: string[]) => {
+  if (!args.length) return showLast(env, user, chat, "");
+  const ids = args.join(" ").match(/\b[EID][1-9]\d*\b/gi) ?? [];
+  if (ids.length > 1) throw new Clarify("Edit one entry at a time.");
+  // A leading number in a sentence may be the amount. Only accept bare
+  // expense IDs with a structured edit command.
+  const numericId = /^\d+$/.test(args[0]) && ["amount", "date", "category", "subcategory", "note", "source"].includes(args[1]);
+  const firstIsKey = /^#?[EID]\d+$/i.test(args[0]) || (!ids.length && (/^#\d+$/.test(args[0]) || numericId));
+  const key = firstIsKey ? args[0] : ids[0];
+  if (!key) {
+    const { results } = await db.recent(env.DB, user.id, 10, "saved");
+    if (!results.length) throw new Clarify("No entries to edit.");
+    return offerChoice(env, user, chat, update, {
+      type: "target", keys: results.map(code), args,
+      names: results.map(r => describe(r, user.currency, true).slice(0, 60)),
+    });
+  }
   const { table, id } = parseCode(key);
-  const entry = await db.entry(env.DB, user.id, id, table);
-  if (!entry) throw new Clarify("Entry not found. Check /last.");
-  if (table === "debt_events") {
-    if (entry.kind === "expense" || entry.kind === "income") return;
-    await editDebt(env.DB, user, entry, args.slice(1));
-    const updated = await db.entry(env.DB, user.id, id, table);
-    if (updated) await showEntries(env, user, chat, [updated]);
-    return;
+  if (firstIsKey) args = args.slice(1);
+  const before = await db.entry(env.DB, user.id, id, table);
+  if (!before) throw new Clarify("Entry not found. Check /last.");
+  if (!args.length) return showEntries(env, user, chat, [before]);
+  if (before.kind === "expense" && args.length === 1) {
+    if (args[0] === "category") return prompt(env, chat, `Category for ${code(before)}`, categoryKeyboard(id));
+    if (args[0] === "subcategory") return prompt(env, chat, `Subcategory for ${code(before)}`, subcategoryKeyboard(id, before.category));
   }
-  if (entry.kind === "expense") {
-    if (field === "category") return prompt(env, chat, `Category for ${code(entry)}`, categoryKeyboard(id));
-    if (field === "subcategory") return prompt(env, chat, `Subcategory for ${code(entry)}`, subcategoryKeyboard(id, entry.category));
+  const { after, natural } = await planEdit(env.HF_TOKEN, user, before, args);
+  const change = db.changeEntry(env.DB, user.id, before, after);
+  if (!natural) {
+    if (!await change.first()) throw changedEntry();
+    return showEntries(env, user, chat, [after]);
   }
-  const value = rest.join(" ");
-  const amount = field === "amount" ? parseCents(value) : null;
-  if (amount) await db.update(env.DB, user.id, id, "amount_cents", amount, table);
-  else if (field === "date" && isIsoDate(value)) await db.update(env.DB, user.id, id, field, value, table);
-  else if (field === "source" || field === "note") await db.update(env.DB, user.id, id, field, value || null, table);
-  else throw new Clarify(`Try /edit ${key} amount 12.50 or change date, source or note.`);
-  const updated = await db.entry(env.DB, user.id, id, table);
-  if (updated) await showEntries(env, user, chat, [updated]);
+
+  const text = editSummary(code(before), before, after, user.currency);
+  const buttons = [button("Keep", "pick:keep"), button("Revert", "pick:revert")];
+  const reply = await tg.sendMessage(env.TG_TOKEN, chat, text, keyboard(buttons, 2));
+  try {
+    const review: Review = { type: "review", before, after };
+    const batch = await db.trackChoice(env.DB, chat, reply.message_id, user.id, update, review, change);
+    if (!batch.at(-1)!.results.length) {
+      await db.dropPrompt(env.DB, chat, reply.message_id);
+      throw changedEntry();
+    }
+  } catch (error) {
+    await tg.deleteMessage(env.TG_TOKEN, chat, reply.message_id);
+    if (!/UNIQUE constraint failed: (receipt_jobs|pending_choices)\.update_id/.test(String(error))) throw error;
+  }
 };
 
 export const entryAction = async (env: Bot, user: db.User, chat: number, messageId: number, data: string) => {
@@ -241,11 +283,11 @@ export const entryAction = async (env: Bot, user: db.User, chat: number, message
   if (action === "open") return render(describe(entry, user.currency), entryKeyboard(entry));
   if (action === "edit") {
     if (entry.kind !== "income" && entry.kind !== "expense") {
-      const help = entry.kind === "collect" || entry.kind === "repay" ? "Reply with an amount or date (YYYY-MM-DD)."
-        : "Reply with an amount, currency code, both (20 USD), or date (YYYY-MM-DD).";
+      const help = entry.kind === "collect" || entry.kind === "repay" ? "Describe the new amount or date."
+        : "Describe the correction, e.g. “20 USD last Friday”.";
       return prompt(env, chat, `Edit ${code(entry)}\n${debtLabel(entry)} · ${money(entry.amount_cents, entry.currency)}\n${help}`, { force_reply: true });
     }
-    return prompt(env, chat, `Edit ${code(entry)}\nReply with an amount or “source Acme”, “date 2026-03-01”, “note lunch”.`, { force_reply: true });
+    return prompt(env, chat, `Edit ${code(entry)}\nDescribe the correction, e.g. “make it 20 and move it to yesterday”.`, { force_reply: true });
   }
   if (entry.kind !== "expense") return;
   if (action === "cat") return render(`Category for ${code(entry)}`, categoryKeyboard(id));

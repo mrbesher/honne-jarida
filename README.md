@@ -10,6 +10,7 @@ Private Telegram bot for income, spending and personal loans.
 | `/income 50 Acme \| bonus` | Records 50 from Acme with an optional note. |
 | `/last` | Lists by transaction date. Tap Recently saved to find backdated entries, or open an ID directly with `/last D1`. |
 | `/edit I12 amount 60` | Corrects an income amount. The Edit button also accepts replies. |
+| `/edit I12 make it 60 and move it to yesterday` | Shows what changed. Tap Revert within 10 minutes to restore the previous values. |
 | `/undo` | Removes the last saved entry, even if backdated. |
 | `/cash` or `/cash 2026-03` | Shows cash on hand, outstanding loans and the month's activity. |
 | `/chart` or `/chart spending` | Shows cash history or the spending mix. |
@@ -17,6 +18,8 @@ Private Telegram bot for income, spending and personal loans.
 | `/recurring` or `/why` | Shows recurring charges or explains monthly spending. |
 
 For a shared receipt, put your share or another person's contribution in the caption. Only your portion counts as spending. Mention any amount owed to record a loan too.
+
+Exact edit commands run directly. For natural language, include the ID anywhere or pick from recently saved entries when prompted. The bot applies a valid correction immediately. Tap Keep to dismiss the summary or leave it to expire. Revert checks for newer changes and dependent repayments before restoring the original entry.
 
 ## Loans
 

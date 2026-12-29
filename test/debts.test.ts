@@ -8,9 +8,14 @@ const bot = (t: test.TestContext) => {
   const { db, sqlite } = database();
   const replies: { text: string; reply_markup?: { inline_keyboard: { text: string; callback_data: string }[][] } }[] = [];
   let transactions: unknown[] = [];
+  let patch: object = {};
+  let calls = 0;
   t.mock.method(globalThis, "fetch", async (input: string, init: RequestInit) => {
     if (input.includes("huggingface.co")) {
-      return Response.json({ choices: [{ message: { content: JSON.stringify({ transactions }) } }] });
+      calls++;
+      const body = JSON.parse(String(init.body));
+      const result = Array.isArray(body.messages[1].content) ? { transactions } : patch;
+      return Response.json({ choices: [{ message: { content: JSON.stringify(result) } }] });
     }
     const body = JSON.parse(String(init.body));
     if (input.endsWith("/sendMessage")) replies.push(body);
@@ -46,8 +51,58 @@ const bot = (t: test.TestContext) => {
     text, from: { id: 1 }, chat: { id: 1 }, message_id: id,
     reply_to_message: { message_id: replies.length, text: replies.at(-1)!.text },
   } });
-  return { send, choices, reply, sqlite, db };
+  return { send, choices, reply, sqlite, db, infer: (result: object) => { patch = result; }, calls: () => calls };
 };
+
+test("natural edits show the difference, revert once for the owner and auto-keep after expiry", async t => {
+  const { send, choices, sqlite, infer, calls } = bot(t);
+  const row = () => sqlite.prepare("SELECT amount_cents,source FROM incomes WHERE id=1").get()!;
+  await send("/income 25 Acme");
+  await send("/edit I1 amount 30");
+  assert.equal(calls(), 0);
+  infer({ amount: 40, source: "Studio" });
+  const review = await send("/edit I1 it was 40 from Studio");
+  assert.match(review, /30\.00 EUR.*40\.00 EUR/);
+  assert.match(review, /Acme.*Studio/);
+  const decide = choices();
+  await decide("Revert", 2);
+  assert.equal(row().amount_cents, 4000);
+  await decide("Revert");
+  assert.deepEqual({ ...row() }, { amount_cents: 3000, source: "Acme" });
+  await send("/edit change I1 to 40 from Studio");
+  const expired = choices();
+  sqlite.exec("UPDATE pending_prompts SET expires_at='2001-01-01'");
+  await expired("Revert");
+  assert.deepEqual({ ...row() }, { amount_cents: 4000, source: "Studio" });
+  infer({ amount: 50 });
+  await send("/edit I1 make it 50");
+  const stale = choices();
+  await send("/edit I1 amount 60");
+  await stale("Revert");
+  assert.equal(row().amount_cents, 6000);
+});
+
+test("edits by reply preserve loan history, reject unsafe changes and pick missing targets", async t => {
+  const { send, choices, reply, infer, sqlite } = bot(t);
+  await send("/lend 40 Sam 2026-03-01");
+  await send("/collect 30 Sam 2026-03-05");
+  await send("/last D1");
+  await choices()("Edit");
+  infer({ amount: 45, date: "2026-03-02" });
+  assert.match(await reply("it was 45 on March 2"), /2026-03-01.*2026-03-02/);
+  await choices()("Keep");
+  infer({ amount: 10 });
+  assert.match(await send("/edit D1 make that ten"), /repayment/i);
+  infer({ amount: 99, id: 2 });
+  await send("/edit D1 change the other one");
+  assert.equal(sqlite.prepare("SELECT amount_cents FROM debt_events WHERE id=1").get()!.amount_cents, 4500);
+  await send("/add 12 groceries");
+  infer({ category: "Eating Out", subcategory: "Cafe", note: "tea" });
+  await send("/edit 12 for tea at a cafe");
+  assert.match(await choices()("E1"), /Groceries.*Cafe/);
+  await choices()("Revert");
+  assert.equal(sqlite.prepare("SELECT subcategory FROM expenses WHERE id=1").get()!.subcategory, "Groceries");
+});
 
 test("keeps both debt directions separate, settles in parts and guards the entire timeline", async t => {
   const { send, sqlite } = bot(t);

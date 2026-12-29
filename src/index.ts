@@ -70,7 +70,7 @@ const handle = async (u: Update, env: Env, attempt = 0) => {
   const callback = u.callback_query;
   const chat = u.message?.chat.id ?? callback?.message.chat.id;
   if (!chat) return;
-  const pick = callback?.data.match(/^pick:(\d+|income|cancel)$/);
+  const pick = callback?.data.match(/^pick:(\d+|income|cancel|keep|revert)$/);
   try {
     if (callback) {
       const user = await db.getUser(env.DB, callback.from.id);
@@ -138,7 +138,7 @@ const onMessage = async (m: Message, env: Env, updateId: number) => {
   const target = original?.text?.match(/^Edit ([EID]\d+)\n/)?.[1];
   if (original && target && m.text && !cmd.startsWith("/")) {
     if (!await db.activePrompt(env.DB, chat, original.message_id)) return reply("Edit expired. Open /last.");
-    await edit(env, user, chat, parseCents(m.text) ? [target, "amount", cmd] : [target, cmd, ...args]);
+    await edit(env, user, chat, updateId, parseCents(m.text) ? [target, "amount", cmd] : [target, cmd, ...args]);
     await db.dropPrompt(env.DB, chat, original.message_id);
     await tg.deleteMessage(env.TG_TOKEN, chat, original.message_id);
     return;
@@ -187,7 +187,7 @@ const onMessage = async (m: Message, env: Env, updateId: number) => {
       return reply(await debtView(env.DB, user, today, names[0] ?? input));
     }
     case "/last": return showLast(env, user, chat, input);
-    case "/edit": return edit(env, user, chat, args);
+    case "/edit": return edit(env, user, chat, updateId, args);
     case "/add": {
       if (!input) return reply("/add 12.50 groceries or send a receipt.");
       const expense = manualExpense(args, today);

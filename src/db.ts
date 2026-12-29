@@ -24,8 +24,6 @@ export type Entry = (NewExpense | NewIncome | Omit<DebtEvent, "base_cents">) & {
   telegram_item_index: number | null;
 };
 
-const EDITABLE = new Set(["date", "amount_cents", "source", "note"]);
-
 export const getUser = (db: D1Database, id: number) =>
   db.prepare("SELECT * FROM users WHERE id=?").bind(id).first<User>();
 
@@ -113,9 +111,38 @@ export type Table = "expenses" | "incomes" | "debt_events";
 const tableFor = (kind: NewEntry["kind"]): Table =>
   kind === "expense" ? "expenses" : kind === "income" ? "incomes" : "debt_events";
 
-export const update = (db: D1Database, userId: number, id: number, field: string, value: string | number | null, table: "expenses" | "incomes") => {
-  if (!EDITABLE.has(field)) throw new Error(`field not editable: ${field}`);
-  return db.prepare(`UPDATE ${table} SET ${field}=? WHERE id=? AND user_id=?`).bind(value, id, userId).run();
+// Both applying and reverting an edit require the row we showed the user to still match.
+export const changeEntry = (db: D1Database, user: number, before: Entry, after: Entry) => {
+  if (before.id !== after.id || before.kind !== after.kind) throw new Error("Mismatched edit");
+  if (before.kind === "expense" || before.kind === "income") {
+    if (after.kind !== "income" && after.kind !== "expense") throw new Error("Expected payment");
+    const expense = before.kind === "expense" && after.kind === "expense";
+    const columns = "date=?, amount_cents=?, source=?, note=?" + (expense ? ", category=?, subcategory=?" : "");
+    const values = (e: typeof before) => [e.date, e.amount_cents, e.source, e.note,
+      ...(e.kind === "expense" ? [e.category, e.subcategory] : [])];
+    return db.prepare(`UPDATE ${tableFor(before.kind)} SET ${columns}
+      WHERE id=? AND user_id=? AND date=? AND amount_cents=? AND source IS ? AND note IS ?
+      ${expense ? "AND category=? AND subcategory=?" : ""} RETURNING id`)
+      .bind(...values(after), before.id, user, ...values(before));
+  }
+  if (after.kind === "income" || after.kind === "expense") throw new Error("Expected debt");
+  // Replay the affected timeline atomically. Only positive principal can change
+  // currency, so only the old currency could become overpaid.
+  const repayment = before.kind === "collect" || before.kind === "repay";
+  const change = after.currency !== before.currency ? 0 : repayment ? -after.amount_cents : after.amount_cents;
+  return db.prepare(`UPDATE debt_events AS d
+    SET date=?, amount_cents=?, currency=?, paid_cents=?, paid_currency=?, base_cents=?
+    WHERE d.id=? AND d.user_id=? AND d.date=? AND d.amount_cents=? AND d.currency=?
+      AND d.paid_cents IS ? AND d.paid_currency IS ? AND d.cash_cents=?
+      AND NOT EXISTS (SELECT 1 FROM (
+        SELECT SUM(CASE WHEN e.id=d.id THEN ? ELSE e.change_cents END)
+          OVER (ORDER BY CASE WHEN e.id=d.id THEN ? ELSE e.date END, e.id) AS remaining
+        FROM debt_events e WHERE e.user_id=d.user_id AND e.person_key=d.person_key
+          AND e.direction=d.direction AND e.currency=d.currency
+      ) WHERE remaining<0) RETURNING id`)
+    .bind(after.date, after.amount_cents, after.currency, after.paid_cents, after.paid_currency, Math.abs(after.debt_cash_cents),
+      before.id, user, before.date, before.amount_cents, before.currency,
+      before.paid_cents, before.paid_currency, before.debt_cash_cents, change, after.date);
 };
 
 export const setCategoryAndSub = (db: D1Database, userId: number, id: number, cat: Category, sub: string) =>
@@ -195,11 +222,18 @@ const insertPrompt = (db: D1Database, chat_id: number, message_id: number) =>
 export const trackPrompt = (db: D1Database, chat: number, message: number) =>
   insertPrompt(db, chat, message).run();
 
-export const trackChoice = (db: D1Database, chat: number, message: number, user: number, update: number, payload: object) =>
+export const trackChoice = (
+  db: D1Database, chat: number, message: number, user: number, update: number, payload: object,
+  change?: D1PreparedStatement,
+) =>
   db.batch([
     insertPrompt(db, chat, message),
     db.prepare(`INSERT INTO pending_choices (chat_id, message_id, user_id, update_id, payload)
       VALUES (?, ?, ?, ?, ?)`).bind(chat, message, user, update, JSON.stringify(payload)),
+    ...(change ? [
+      db.prepare("INSERT INTO receipt_jobs (update_id, extracted_json, completed_at) VALUES (?, '[]', datetime('now'))").bind(update),
+      change,
+    ] : []),
   ]);
 
 // Only the original sender can consume a choice, including when two taps arrive together.
