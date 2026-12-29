@@ -12,7 +12,9 @@ const bot = (t: test.TestContext) => {
     if (input.includes("huggingface.co")) {
       return Response.json({ choices: [{ message: { content: JSON.stringify({ transactions }) } }] });
     }
-    if (input.endsWith("/sendMessage")) replies.push(JSON.parse(String(init.body)));
+    const body = JSON.parse(String(init.body));
+    if (input.endsWith("/sendMessage")) replies.push(body);
+    if (input.endsWith("/editMessageText")) replies[body.message_id - 1] = body;
     return Response.json({ ok: true, result: { message_id: replies.length } });
   });
   let id = 0;
@@ -40,7 +42,11 @@ const bot = (t: test.TestContext) => {
       return deliver({ update_id: ++id, callback_query: { message, id: "cb", from: { id: user }, data: match.callback_data } });
     };
   };
-  return { send, choices, sqlite, db };
+  const reply = (text: string) => deliver({ update_id: ++id, message: {
+    text, from: { id: 1 }, chat: { id: 1 }, message_id: id,
+    reply_to_message: { message_id: replies.length, text: replies.at(-1)!.text },
+  } });
+  return { send, choices, reply, sqlite, db };
 };
 
 test("keeps both debt directions separate, settles in parts and guards the entire timeline", async t => {
@@ -77,6 +83,34 @@ test("a mixed receipt is atomic and undo uses insertion order even when backdate
   await send("/undo");
   assert.equal(sqlite.prepare("SELECT COUNT(*) n FROM expenses").get()!.n, 0);
   assert.equal(sqlite.prepare("SELECT COUNT(*) n FROM incomes").get()!.n, 1);
+});
+
+test("recent saves expose backdated entries and loan edits preserve valid repayment history", async t => {
+  const { send, choices, reply, sqlite } = bot(t);
+  const post = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (!String(url).includes("frankfurter.dev")) return post(url, init);
+    const date = new URL(String(url)).searchParams.get("date");
+    return Response.json([{ date, base: "USD", quote: "EUR", rate: date === "2026-02-02" ? 0.8 : 0.9 }]);
+  };
+  await send("/income 100 Acme");
+  await send("/lend 20 Robin 2026-02-02");
+  assert.match(await send("/last"), /^I1.*\nD1/);
+  assert.match(await choices()("Recently saved"), /^D1.*\nI1/);
+  await choices()("D1");
+  await choices()("Edit");
+  assert.match(await reply("USD"), /20\.00 USD/);
+  assert.match(await send("/last D1"), /20\.00 USD\nCash -16\.00 EUR/);
+  assert.match(await send("/last D1", 2), /not found/i);
+  assert.equal(sqlite.prepare("SELECT cash_cents FROM debt_events WHERE id=1").get()!.cash_cents, -1600);
+  await send("/collect 15 USD Robin 2026-02-02");
+  assert.match(await send("/edit D1 amount 10"), /repayment/i);
+  assert.match(await send("/edit D1 currency EUR"), /repayment/i);
+  assert.match(await send("/edit D1 date 2026-02-03"), /repayment/i);
+  assert.match(await send("/edit D2 date 2026-02-01"), /repayment/i);
+  assert.match(await send("/edit D1 amount 30"), /Owed to you 15\.00 USD/);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) n FROM debt_events").get()!.n, 2);
+  assert.match(await send("/edit D1 date 2026-01-02"), /Cash -27\.00 EUR\nD1 · 2026-01-02/);
 });
 
 test("foreign principal closes independently of cash rates, including negotiated and final credits", async t => {

@@ -17,6 +17,7 @@ export type User = {
 
 export type NewEntry = NewExpense | NewIncome | DebtEvent;
 export type Entry = (NewExpense | NewIncome | Omit<DebtEvent, "base_cents">) & {
+  debt_cash_cents: number;
   duplicate_id?: number | null;
   id: number;
   telegram_update_id: number | null;
@@ -128,18 +129,13 @@ export const entry = (db: D1Database, userId: number, id: number, table: Table) 
   return db.prepare(`SELECT * FROM ledger WHERE id=? AND user_id=? AND ${condition}`).bind(id, userId).first<Entry>();
 };
 
-export const recent = (db: D1Database, userId: number, limit: number) =>
+export const recent = (db: D1Database, userId: number, limit: number, order: "date" | "saved" = "date") =>
   db.prepare(`SELECT * FROM ledger WHERE user_id=?
-    ORDER BY date DESC, created_at DESC, telegram_update_id DESC, telegram_item_index DESC, id DESC LIMIT ?`)
+    ORDER BY ${order === "date" ? "date DESC," : ""} created_at DESC, telegram_update_id DESC, telegram_item_index DESC, id DESC LIMIT ?`)
     .bind(userId, limit).all<Entry>();
 
-const lastAdded = (db: D1Database, userId: number) =>
-  db.prepare(`SELECT * FROM ledger WHERE user_id=?
-    ORDER BY created_at DESC, telegram_update_id DESC, telegram_item_index DESC, id DESC LIMIT 1`)
-    .bind(userId).first<Entry>();
-
 export const undo = async (db: D1Database, userId: number, updateId: number) => {
-  const row = await lastAdded(db, userId);
+  const [row] = (await recent(db, userId, 1, "saved")).results;
   if (!row) return null;
   const [removed] = await db.batch([
     db.prepare(`DELETE FROM ${tableFor(row.kind)} WHERE user_id=? AND id=?

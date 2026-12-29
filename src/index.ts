@@ -5,7 +5,7 @@ import { ask as financeAsk } from "./ask.ts";
 import { cashOverview, chartView, validMonth } from "./reports.ts";
 import { debtCommand, debtHelp, debtLabel, debtView, historyNames, isDebt } from "./debts.ts";
 import { AmbiguousName } from "./query.ts";
-import { choose, edit, entryAction, manualExpense, manualIncome, offerChoice, save, showEntries, storeEntries } from "./entries.ts";
+import { choose, edit, entryAction, manualExpense, manualIncome, offerChoice, save, showEntries, showLast, storeEntries } from "./entries.ts";
 import { extract, type Extracted } from "./extract.ts";
 import { RateUnavailable } from "./fx.ts";
 import { Clarify, money, parseCents } from "./money.ts";
@@ -135,7 +135,7 @@ const onMessage = async (m: Message, env: Env, updateId: number) => {
   const input = args.join(" ");
 
   const original = m.reply_to_message;
-  const target = original?.text?.match(/^Edit ([EI]\d+)\n/)?.[1];
+  const target = original?.text?.match(/^Edit ([EID]\d+)\n/)?.[1];
   if (original && target && m.text && !cmd.startsWith("/")) {
     if (!await db.activePrompt(env.DB, chat, original.message_id)) return reply("Edit expired. Open /last.");
     await edit(env, user, chat, parseCents(m.text) ? [target, "amount", cmd] : [target, cmd, ...args]);
@@ -186,12 +186,7 @@ const onMessage = async (m: Message, env: Env, updateId: number) => {
       if (names.length > 1) return offerChoice(env, user, chat, updateId, { type: "history", names });
       return reply(await debtView(env.DB, user, today, names[0] ?? input));
     }
-    case "/last": {
-      const limit = Number(input || 10);
-      if (!Number.isInteger(limit) || limit < 1 || limit > 30) return reply("/last 1 to /last 30");
-      const { results } = await db.recent(env.DB, user.id, limit);
-      return showEntries(env, user, chat, results);
-    }
+    case "/last": return showLast(env, user, chat, input);
     case "/edit": return edit(env, user, chat, args);
     case "/add": {
       if (!input) return reply("/add 12.50 groceries or send a receipt.");

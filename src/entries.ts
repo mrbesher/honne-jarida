@@ -1,7 +1,7 @@
 import * as db from "./db.ts";
 import * as tg from "./telegram.ts";
-import { balances, debtLabel, paymentAccounts, personKey, resolveDebt, transferText, type DebtEvent } from "./debts.ts";
-import { Clarify, currencyCode, money, parseCents } from "./money.ts";
+import { balances, debtLabel, editDebt, paymentAccounts, personKey, resolveDebt, separateCredit, transferText, type DebtEvent } from "./debts.ts";
+import { Clarify, currencyCode, money, parseCents, signedMoney } from "./money.ts";
 import { rate } from "./fx.ts";
 import type { Extracted, Income } from "./extract.ts";
 import { CATEGORIES, TAXONOMY, canonicalCategory, canonicalSubcategory, type Category } from "./taxonomy.ts";
@@ -38,12 +38,14 @@ const describe = (e: db.Entry, ccy: string, brief = false) => {
   const details = [source, e.note].filter(Boolean).join(" · ");
   if (brief) return [code(e), e.date, label, details.slice(0, 40),
     e.duplicate_id ? "Possible duplicate" : ""].filter(Boolean).join(" · ");
-  return [label, details, `${code(e)} · ${e.date}`].filter(Boolean).join("\n");
+  const cash = e.kind !== "income" && e.kind !== "expense" && e.paid_currency && e.paid_currency !== ccy
+    ? `Cash ${signedMoney(e.debt_cash_cents, ccy)}` : "";
+  return [label, details, cash, `${code(e)} · ${e.date}`].filter(Boolean).join("\n");
 };
 
 const entryKeyboard = (e: db.Entry, duplicate = false) => {
   const controls = [button(duplicate ? "Keep both" : "Done", `ok:${e.id}`)];
-  if (e.kind === "expense" || e.kind === "income") controls.push(button("Edit", `edit:${code(e)}`));
+  if (e.kind === "expense" || e.kind === "income" || !separateCredit(e)) controls.push(button("Edit", `edit:${code(e)}`));
   if (e.kind === "expense") controls.push(button("Category", `cat:${e.id}`));
   controls.push(button(duplicate ? "Delete new" : "Delete", `delete:${code(e)}`));
   return keyboard(controls, 4);
@@ -54,12 +56,37 @@ const prompt = async (env: Bot, chat: number, text: string, markup: object) => {
   await db.trackPrompt(env.DB, chat, reply.message_id);
 };
 
+const entryList = (rows: db.Entry[], currency: string, order?: "date" | "saved") => {
+  const text = rows.map(r => describe(r, currency, true)).join("\n");
+  const markup = keyboard(rows.map(r => button(code(r), `open:${code(r)}`)), 5);
+  if (order) {
+    markup.inline_keyboard.push([order === "date"
+      ? button("Recently saved", `saved:${rows.length}`)
+      : button("By transaction date", `date:${rows.length}`)]);
+  }
+  return { text, markup };
+};
+
+export const showLast = async (env: Bot, user: db.User, chat: number, input: string) => {
+  if (/^#?[EID]/i.test(input)) {
+    const { table, id } = parseCode(input);
+    const entry = await db.entry(env.DB, user.id, id, table);
+    if (!entry) throw new Clarify("Entry not found. Check /last.");
+    return showEntries(env, user, chat, [entry]);
+  }
+  const limit = Number(input || 10);
+  if (!Number.isInteger(limit) || limit < 1 || limit > 30) throw new Clarify("Try /last, /last 20 or /last D1.");
+  const { results } = await db.recent(env.DB, user.id, limit);
+  if (!results.length) return tg.sendMessage(env.TG_TOKEN, chat, "No entries.");
+  const { text, markup } = entryList(results, user.currency, "date");
+  return prompt(env, chat, text, markup);
+};
+
 export const showEntries = async (env: Bot, user: db.User, chat: number, rows: db.Entry[]) => {
   if (!rows.length) return tg.sendMessage(env.TG_TOKEN, chat, "No entries.");
   if (rows.length > 1) {
-    const lines = rows.map(r => describe(r, user.currency, true));
-    const controls = rows.map(r => button(code(r), `open:${code(r)}`));
-    return prompt(env, chat, lines.join("\n"), keyboard(controls, 5));
+    const { text, markup } = entryList(rows, user.currency);
+    return prompt(env, chat, text, markup);
   }
   const [e] = rows;
   let text = describe(e, user.currency);
@@ -170,7 +197,13 @@ export const edit = async (env: Bot, user: db.User, chat: number, args: string[]
   const { table, id } = parseCode(key);
   const entry = await db.entry(env.DB, user.id, id, table);
   if (!entry) throw new Clarify("Entry not found. Check /last.");
-  if (table === "debt_events") throw new Clarify("Delete and re-enter a mistaken debt event via /last.");
+  if (table === "debt_events") {
+    if (entry.kind === "expense" || entry.kind === "income") return;
+    await editDebt(env.DB, user, entry, args.slice(1));
+    const updated = await db.entry(env.DB, user.id, id, table);
+    if (updated) await showEntries(env, user, chat, [updated]);
+    return;
+  }
   if (entry.kind === "expense") {
     if (field === "category") return prompt(env, chat, `Category for ${code(entry)}`, categoryKeyboard(id));
     if (field === "subcategory") return prompt(env, chat, `Subcategory for ${code(entry)}`, subcategoryKeyboard(id, entry.category));
@@ -187,8 +220,16 @@ export const edit = async (env: Bot, user: db.User, chat: number, args: string[]
 
 export const entryAction = async (env: Bot, user: db.User, chat: number, messageId: number, data: string) => {
   const [action, key, category, sub] = data.split(":");
-  const { table, id } = parseCode(key);
   const render = (text: string, markup: object) => tg.editMessageText(env.TG_TOKEN, chat, messageId, text, markup);
+  if (action === "date" || action === "saved") {
+    const limit = Number(key);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 30) return;
+    const { results } = await db.recent(env.DB, user.id, limit, action);
+    if (!results.length) throw new Clarify("No entries.");
+    const { text, markup } = entryList(results, user.currency, action);
+    return render(text, markup);
+  }
+  const { table, id } = parseCode(key);
   if (action === "ok" || action === "delete") {
     if (action === "delete") await db.remove(env.DB, user.id, id, table);
     await db.dropPrompt(env.DB, chat, messageId);
@@ -199,6 +240,11 @@ export const entryAction = async (env: Bot, user: db.User, chat: number, message
   if (!entry) throw new Clarify("Entry no longer exists.");
   if (action === "open") return render(describe(entry, user.currency), entryKeyboard(entry));
   if (action === "edit") {
+    if (entry.kind !== "income" && entry.kind !== "expense") {
+      const help = entry.kind === "collect" || entry.kind === "repay" ? "Reply with an amount or date (YYYY-MM-DD)."
+        : "Reply with an amount, currency code, both (20 USD), or date (YYYY-MM-DD).";
+      return prompt(env, chat, `Edit ${code(entry)}\n${debtLabel(entry)} · ${money(entry.amount_cents, entry.currency)}\n${help}`, { force_reply: true });
+    }
     return prompt(env, chat, `Edit ${code(entry)}\nReply with an amount or “source Acme”, “date 2026-03-01”, “note lunch”.`, { force_reply: true });
   }
   if (entry.kind !== "expense") return;

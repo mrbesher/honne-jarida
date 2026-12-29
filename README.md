@@ -8,7 +8,7 @@ Private Telegram bot for income, spending and personal loans.
 | --- | --- |
 | `/add 12.50 groceries` | Adds a purchase. Text and photos also work. |
 | `/income 50 Acme \| bonus` | Records 50 from Acme with an optional note. |
-| `/last` | Tap an ID to edit or delete. E is an expense, I is income, D is a debt event. |
+| `/last` | Lists by transaction date. Tap Recently saved to find backdated entries, or open an ID directly with `/last D1`. |
 | `/edit I12 amount 60` | Corrects an income amount. The Edit button also accepts replies. |
 | `/undo` | Removes the last saved entry, even if backdated. |
 | `/cash` or `/cash 2026-03` | Shows cash on hand, outstanding loans and the month's activity. |
@@ -35,7 +35,9 @@ Use full names when adding a loan. For repayments, `/debts` and loan questions i
 
 Amounts default to your account currency. Add a currency after the amount or a date at the end, as in `/lend 100 USD Alex 2026-03-01`. A repayment in another currency uses the payment date's rate unless you give the agreed credit (“Alex paid me €45, clearing 50 USD”) or confirm full settlement (“Alex paid me €88 and we’re settled”). If multiple currencies could apply, name the debt currency. Repayments cannot take any dated balance below zero.
 
-Only principal is tracked. Each transfer affects cash at its own date's rate, while the balance stays in the agreed currency. An exchange-rate difference can remain in cash after settlement. For a correction, delete the mistaken event in `/last` and enter it again. Undo dependent repayments first if necessary.
+Only principal is tracked. Each transfer affects cash at its own date's rate, while the balance stays in the agreed currency. An exchange-rate difference can remain in cash after settlement.
+
+In `/last`, tap an ID (E for expense, I for income, D for debt), then Edit. Reply with a date (YYYY-MM-DD) or amount. For simple loans you can also send a currency code or an amount with a currency code. Changing the repayment currency or a separately agreed credit requires deleting and re-entering the event. Corrections cannot leave a negative balance anywhere in the timeline.
 
 ## Deployment
 

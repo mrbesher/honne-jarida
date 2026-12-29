@@ -1,6 +1,7 @@
 import { Clarify, currencyCode, money, parseCents } from "./money.ts";
 import { rate, RateUnavailable } from "./fx.ts";
-import type { User } from "./db.ts";
+import type { Entry, User } from "./db.ts";
+import { isIsoDate, localDate } from "./time.ts";
 
 const actions = {
   lend: "Lent to", borrow: "Borrowed from", collect: "Received back from", repay: "Repaid",
@@ -138,9 +139,58 @@ export const resolveDebt = async (
   };
 };
 
-export const transferText = (r: Pick<DebtEvent, "paid_currency" | "paid_cents" | "amount_cents" | "currency">) =>
-  r.paid_cents && r.paid_currency && (r.paid_currency !== r.currency || r.paid_cents !== r.amount_cents)
-    ? `Transferred ${money(r.paid_cents, r.paid_currency)}` : "";
+type Transfer = Pick<DebtEvent, "paid_currency" | "paid_cents" | "amount_cents" | "currency">;
+export const separateCredit = (r: Transfer) =>
+  r.paid_cents !== null && (r.paid_currency !== r.currency || r.paid_cents !== r.amount_cents);
+
+export const transferText = (r: Transfer) =>
+  separateCredit(r) ? `Transferred ${money(r.paid_cents!, r.paid_currency!)}` : "";
+
+export const editDebt = async (
+  db: D1Database, user: User, entry: Extract<Entry, { person: string }>, args: string[],
+) => {
+  if (separateCredit(entry)) throw new Clarify("This transfer has a separate credit. Delete and re-enter it via /last.");
+  const today = localDate(user.timezone!);
+  const field = ["date", "amount", "currency"].includes(args[0]) ? args[0] : null;
+  const [value = "", unit, extra] = field ? args.slice(1) : args;
+  let { date, currency, amount_cents: cents } = entry;
+  if (field === "date" || (!field && isIsoDate(value))) {
+    if (unit || !isIsoDate(value) || value > today) throw new Clarify("Enter a date through today as YYYY-MM-DD.");
+    date = value;
+  } else {
+    const amount = parseCents(value);
+    const code = currencyCode(amount ? unit ?? "" : value);
+    if (extra || (!amount && !code) || (unit && (!amount || !code)) ||
+        (field === "amount" && !amount) || (field === "currency" && amount)) {
+      throw new Clarify("Use an amount, currency code or both, e.g. 20 USD.");
+    }
+    cents = amount ?? cents;
+    currency = code ?? currency;
+  }
+  const repayment = entry.kind === "collect" || entry.kind === "repay";
+  if (repayment && currency !== entry.currency) {
+    throw new Clarify("To change a repayment currency, delete and re-enter it with the agreed credit.");
+  }
+  const opening = entry.paid_cents === null;
+  const base = opening ? 0 : Math.round(cents * await rate(currency, date, user.currency, today));
+  if (!Number.isSafeInteger(base)) throw new Clarify("Check the amount and currency.");
+
+  // Replay the affected timeline atomically. Changing currency can only move a
+  // positive principal, so only the old currency could become overpaid.
+  const change = currency !== entry.currency ? 0 : repayment ? -cents : cents;
+  const result = await db.prepare(`UPDATE debt_events AS d
+    SET date=?, amount_cents=?, currency=?, paid_cents=?, paid_currency=?, base_cents=?
+    WHERE d.id=? AND d.user_id=? AND d.date=? AND d.amount_cents=? AND d.currency=?
+      AND NOT EXISTS (SELECT 1 FROM (
+        SELECT SUM(CASE WHEN e.id=d.id THEN ? ELSE e.change_cents END)
+          OVER (ORDER BY CASE WHEN e.id=d.id THEN ? ELSE e.date END, e.id) AS remaining
+        FROM debt_events e WHERE e.user_id=d.user_id AND e.person_key=d.person_key
+          AND e.direction=d.direction AND e.currency=d.currency
+      ) WHERE remaining<0)`)
+    .bind(date, cents, currency, opening ? null : cents, opening ? null : currency, base,
+      entry.id, user.id, entry.date, entry.amount_cents, entry.currency, change, date).run();
+  if (!result.meta.changes) throw new Clarify("Check the entry and its repayments in /debts. Nothing changed.");
+};
 
 const balanceText = (owed: number, owe: number, currency: string) => [
   owed ? `Owed to you  ${money(owed, currency)}` : "",
