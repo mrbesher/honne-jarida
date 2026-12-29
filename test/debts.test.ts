@@ -199,6 +199,34 @@ test("a loan and its first repayment can be entered together, but a second curre
   assert.match(await send("/collect 5 GBP Sam"), /specify the debt currency/i);
 });
 
+test("one first-saved name spans currencies, dates and directions within each account", async t => {
+  const { send, sqlite, db } = bot(t);
+  await send("/owe 30 Robin Taylor 2026-03-01");
+  const confirmation = await send("/owed 12 USD ROBIN TAYLOR 2026-01-01");
+  await send("/owed 7 robin taylor 2026-02-01");
+  await send("/owe 9 ROBIN TAYLOR", 2);
+  const overview = await send("/debts");
+  assert.equal(overview.match(/Robin Taylor/gi)?.length, 1);
+  assert.match(overview, /Robin Taylor\n/);
+  assert.match(overview, /You owe 30\.00 EUR/);
+  assert.match(overview, /Owes you 7\.00 EUR/);
+  assert.match(overview, /12\.00 USD/);
+  assert.match(confirmation, /Robin Taylor/);
+  assert.match(await send("/debts", 2), /ROBIN TAYLOR/);
+  for (const cmd of ["/last", "/debts taylor", "/collect 2 robin"]) {
+    const text = await send(cmd);
+    assert.match(text, /Robin Taylor/);
+    assert.doesNotMatch(text, /ROBIN TAYLOR|robin taylor/);
+  }
+  const { open, events } = await runDebtQuery(db, 1, { person: "Taylor" }, "2026-02-28");
+  assert.equal(open.length, 2);
+  assert.equal(events.length, 2);
+  assert.ok([...open, ...events].every(e => e.person === "Robin Taylor"));
+  sqlite.exec("DELETE FROM debt_events WHERE id=1");
+  assert.match(await send("/last D2"), /Robin Taylor/);
+  assert.equal(sqlite.prepare("SELECT person FROM debt_events WHERE id=2").get()!.person, "ROBIN TAYLOR");
+});
+
 test("whole names or unique words resolve by user, date and direction, including settled history", async t => {
   const { send, db } = bot(t);
   await send("/lend 40 Robin Taylor 2026-03-01");

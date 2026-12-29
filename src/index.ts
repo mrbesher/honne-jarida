@@ -338,10 +338,11 @@ const formatPending = (u: db.User) => {
 const stripMarkdown = (s: string) => s.replaceAll("\u2014", "-").replace(/\*\*([^*]+?)\*\*/g, "$1").replace(/\*\*/g, "").replace(/__([^_]+?)__/g, "$1");
 
 const backup = async (env: Env) => {
-  const [{ results: ex }, { results: inc }, { results: debts }] = await Promise.all([
+  const [{ results: ex }, { results: inc }, { results: debts }, { results: debtPeople }] = await Promise.all([
     db.allExpenses(env.DB), db.allIncomes(env.DB), env.DB.prepare("SELECT * FROM debt_events ORDER BY id").all(),
+    env.DB.prepare("SELECT * FROM debt_people ORDER BY user_id, person_key").all(),
   ]);
-  await env.BACKUP.put(`backup-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify({ expenses: ex, incomes: inc, debts }));
+  await env.BACKUP.put(`backup-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify({ expenses: ex, incomes: inc, debts, debtPeople }));
 };
 
 const digest = async (env: Env) => {

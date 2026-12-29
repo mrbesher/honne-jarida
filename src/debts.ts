@@ -45,16 +45,18 @@ type History = {
 };
 
 export const balances = (db: D1Database, userId: number, through: string, person?: string) =>
-  db.prepare(`SELECT MIN(person) AS person, currency,
+  db.prepare(`SELECT display_name AS person, currency,
     SUM(CASE WHEN direction='owed_to_me' THEN change_cents ELSE 0 END) AS owed_to_me_cents,
     SUM(CASE WHEN direction='i_owe' THEN change_cents ELSE 0 END) AS i_owe_cents
-    FROM debt_events WHERE user_id=? AND date<=? ${person ? "AND person_key=?" : ""}
+    FROM debt_events JOIN debt_people USING (user_id, person_key)
+    WHERE user_id=? AND date<=? ${person ? "AND person_key=?" : ""}
     GROUP BY person_key, currency HAVING owed_to_me_cents>0 OR i_owe_cents>0
     ORDER BY person_key, currency`).bind(userId, through, ...(person ? [personKey(person)] : [])).all<Balance>();
 
 export const history = (db: D1Database, userId: number, person: string, through: string, from = "") =>
-  db.prepare(`SELECT date, id, action, person, amount_cents, currency, paid_cents, paid_currency, direction, remaining_cents, cash_cents, note
-    FROM debt_history WHERE user_id=? AND person_key=? AND date BETWEEN ? AND ?
+  db.prepare(`SELECT date, id, action, display_name AS person, amount_cents, currency, paid_cents, paid_currency, direction, remaining_cents, cash_cents, note
+    FROM debt_history JOIN debt_people USING (user_id, person_key)
+    WHERE user_id=? AND person_key=? AND date BETWEEN ? AND ?
     ORDER BY date, id`).bind(userId, personKey(person), from, through).all<History>();
 
 // Pad both sides so a name can match whole words, never a prefix.
@@ -62,9 +64,11 @@ const nameFilter = "instr(' ' || person_key || ' ', ?) > 0";
 const padded = (name: string) => ` ${personKey(name)} `;
 
 export const historyNames = async (db: D1Database, userId: number, name: string, through: string) => {
-  const { results } = await db.prepare(`SELECT MIN(person) AS person FROM debt_events
-    WHERE user_id=? AND date<=? AND ${nameFilter} GROUP BY person_key ORDER BY person_key`)
-    .bind(userId, through, padded(name)).all<{ person: string }>();
+  const { results } = await db.prepare(`SELECT display_name AS person FROM debt_people p
+    WHERE user_id=? AND ${nameFilter} AND EXISTS (SELECT 1 FROM debt_events e
+      WHERE e.user_id=p.user_id AND e.person_key=p.person_key AND e.date<=?)
+    ORDER BY person_key`)
+    .bind(userId, padded(name), through).all<{ person: string }>();
   return results.map(r => r.person);
 };
 
@@ -73,8 +77,9 @@ type Account = { person: string; amounts: Map<string, number> };
 export const paymentAccounts = async (
   db: D1Database, userId: number, name: string, date: string, collecting: boolean, prior: DebtEvent[],
 ) => {
-  const { results } = await db.prepare(`SELECT MIN(person) AS person, currency, SUM(change_cents) AS remaining
-    FROM debt_events WHERE user_id=? AND date<=? AND direction=? AND ${nameFilter}
+  const { results } = await db.prepare(`SELECT display_name AS person, currency, SUM(change_cents) AS remaining
+    FROM debt_events JOIN debt_people USING (user_id, person_key)
+    WHERE user_id=? AND date<=? AND direction=? AND ${nameFilter}
     GROUP BY person_key, currency HAVING remaining>0 ORDER BY person_key, currency`)
     .bind(userId, date, collecting ? "owed_to_me" : "i_owe", padded(name))
     .all<{ person: string; currency: string; remaining: number }>();
@@ -174,11 +179,16 @@ export const debtView = async (db: D1Database, user: User, today: string, person
   if (!person) {
     const { results } = await balances(db, user.id, today);
     if (!results.length) return "No open debts.\n" + debtHelp;
-    const lines = results.map(row => {
-      const amounts = balanceText(row.owed_to_me_cents, row.i_owe_cents, row.currency);
-      return `${row.person} · ${amounts.replace("\n", " · ")}`;
+    const groups = Map.groupBy(results, row => row.person);
+    const blocks = Array.from(groups, ([name, rows]) => {
+      const lines = [name];
+      for (const row of rows) {
+        if (row.i_owe_cents) lines.push(`• You owe ${money(row.i_owe_cents, row.currency)}`);
+        if (row.owed_to_me_cents) lines.push(`• Owes you ${money(row.owed_to_me_cents, row.currency)}`);
+      }
+      return lines.join("\n");
     });
-    return [...lines, "", "/debts name for history"].join("\n");
+    return [...blocks, "/debts name for history"].join("\n\n");
   }
   const { results } = await history(db, user.id, person, today);
   if (!results.length) return `No debt history for ${person}.`;

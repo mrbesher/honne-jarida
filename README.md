@@ -32,7 +32,7 @@ Exact edit commands run directly. For natural language, include the ID anywhere 
 | Existing balance owed to you | None | `/owed 50 Alex` |
 | Existing balance you owe | None | `/owe 40 Sam` |
 
-Use `/debts` for open balances and `/debts Alex` for a dated history, including settled balances. Enter each opening balance once. Loans with the same name, currency and direction share a balance.
+Use `/debts` for open balances and `/debts Alex` for a dated history, including settled balances. Each person appears once, with separate balances by currency and direction. The first spelling you save stays on display until you delete that person's entire history. Enter each opening balance once.
 
 Use full names when adding a loan. For repayments, `/debts` and loan questions in `/ask`, a first or last name works when unique. If several people match, tap a name. For an unclear incoming payment from a borrower, choose repayment or income. Choices expire in 10 minutes. Cancelling leaves the whole message unsaved.
 

@@ -87,7 +87,7 @@ export const savedEntries = (db: D1Database, userId: number, updateId: number) =
         AND source IS e.source AND note IS e.note)
     ELSE (SELECT MAX(id) FROM debt_events
       WHERE user_id=e.user_id AND date=e.date AND amount_cents=e.amount_cents AND id<e.id
-        AND action=e.kind AND person=e.person AND currency=e.currency AND cash_cents=e.debt_cash_cents)
+        AND action=e.kind AND person_key=e.person_key AND currency=e.currency AND cash_cents=e.debt_cash_cents)
     END AS duplicate_id
     FROM ledger AS e WHERE e.user_id=? AND e.telegram_update_id=? ORDER BY e.telegram_item_index`)
     .bind(userId, updateId);
