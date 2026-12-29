@@ -1,10 +1,13 @@
+import { cashChange, flowColumns, type CashTotals } from "./db.ts";
+import { balances, history, historyNames, personKey } from "./debts.ts";
+import { Clarify } from "./money.ts";
 import { CATEGORIES, canonicalCategory, canonicalSubcategory } from "./taxonomy.ts";
-import { isIsoDate } from "./time.ts";
+import { isIsoDate, shiftMonth } from "./time.ts";
 
 type Aggregate = "sum" | "count" | "avg" | "min" | "max";
 type CommonGroup = "source" | "date" | "month" | "weekday";
 type ExpenseGroup = CommonGroup | "category" | "subcategory";
-type CommonOrder = Aggregate | "date" | "amount_cents" | "source";
+type CommonOrder = Aggregate | CommonGroup | "amount_cents";
 type ExpenseOrder = CommonOrder | "category" | "subcategory";
 
 type CommonWhere = {
@@ -12,6 +15,7 @@ type CommonWhere = {
   date_to?: string;
   min_cents?: number;
   max_cents?: number;
+  text_like?: string;
   note_like?: string;
   source_like?: string;
 };
@@ -65,13 +69,11 @@ const EXPENSE_GROUP_SQL: Record<ExpenseGroup, string> = {
 };
 
 const AGGREGATES = new Set(Object.keys(AGG_SQL));
-const COMMON_ORDERS = new Set(["sum", "count", "avg", "min", "max", "date", "amount_cents", "source"]);
-const EXPENSE_ORDERS = new Set([...COMMON_ORDERS, "category", "subcategory"]);
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
 
 const QUERY_KEYS = new Set(["where", "group_by", "select", "order_by", "limit"]);
-const COMMON_WHERE_KEYS = new Set(["date_from", "date_to", "min_cents", "max_cents", "note_like", "source_like"]);
+const COMMON_WHERE_KEYS = new Set(["date_from", "date_to", "min_cents", "max_cents", "text_like", "note_like", "source_like"]);
 const EXPENSE_WHERE_KEYS = new Set([...COMMON_WHERE_KEYS, "category_in", "category_not_in", "subcategory_in", "subcategory_not_in"]);
 const ORDER_KEYS = new Set(["col", "dir"]);
 const CASHFLOW_KEYS = new Set(["date_from", "date_to", "group_by"]);
@@ -95,7 +97,7 @@ const optionalString = (value: unknown, name: string) => {
 
 const optionalInteger = (value: unknown, name: string) => {
   if (value === undefined) return undefined;
-  if (!Number.isInteger(value)) throw new Error(`${name} must be an integer`);
+  if (!Number.isSafeInteger(value)) throw new Error(`${name} must be an integer`);
   return value as number;
 };
 
@@ -113,13 +115,19 @@ const stringArray = (value: unknown, name: string): string[] => {
   return value;
 };
 
+const dateRange = (raw: Record<string, unknown>) => {
+  const from = optionalString(raw.date_from, "date_from");
+  const to = optionalString(raw.date_to, "date_to");
+  if (from !== undefined && !isIsoDate(from)) throw new Error("date_from must be a valid YYYY-MM-DD date");
+  if (to !== undefined && !isIsoDate(to)) throw new Error("date_to must be a valid YYYY-MM-DD date");
+  if (from && to && from > to) throw new Error("date_from must precede date_to");
+  return { from, to };
+};
+
 const pushCommonWhere = (where: string[], params: (string | number)[], raw: Record<string, unknown>) => {
-  const dateFrom = optionalString(raw.date_from, "date_from");
-  const dateTo = optionalString(raw.date_to, "date_to");
-  if (dateFrom && !isIsoDate(dateFrom)) throw new Error("date_from must be a valid YYYY-MM-DD date");
-  if (dateTo && !isIsoDate(dateTo)) throw new Error("date_to must be a valid YYYY-MM-DD date");
-  if (dateFrom) { where.push("date >= ?"); params.push(dateFrom); }
-  if (dateTo) { where.push("date <= ?"); params.push(dateTo); }
+  const { from, to } = dateRange(raw);
+  if (from) { where.push("date >= ?"); params.push(from); }
+  if (to) { where.push("date <= ?"); params.push(to); }
   const min = optionalInteger(raw.min_cents, "min_cents");
   const max = optionalInteger(raw.max_cents, "max_cents");
   if (min !== undefined) { where.push("amount_cents >= ?"); params.push(min); }
@@ -131,47 +139,6 @@ const normalized = (value: string) => value
   .toLocaleUpperCase()
   .toLocaleLowerCase()
   .replaceAll("\u0307", "");
-
-const textMatches = (row: Record<string, unknown>, noteLike?: string, sourceLike?: string) =>
-  (!noteLike || normalized(String(row.note ?? "")).includes(normalized(noteLike)))
-  && (!sourceLike || normalized(String(row.source ?? "")).includes(normalized(sourceLike)));
-
-const groupValue = (row: Record<string, unknown>, group: string): unknown => {
-  if (group === "month") return String(row.date).slice(0, 7);
-  if (group === "weekday") return String(new Date(`${row.date}T00:00:00Z`).getUTCDay());
-  return row[group];
-};
-
-const aggregateRows = (rows: Record<string, unknown>[], groups: string[], aggregates: Aggregate[]) => {
-  const buckets = new Map<string, { values: Record<string, unknown>; rows: Record<string, unknown>[] }>();
-  if (!groups.length) buckets.set("", { values: {}, rows: [] });
-  for (const row of rows) {
-    const values = Object.fromEntries(groups.map(group => [group, groupValue(row, group)]));
-    const key = groups.length ? JSON.stringify(Object.values(values)) : "";
-    const bucket = buckets.get(key) ?? { values, rows: [] };
-    bucket.rows.push(row);
-    buckets.set(key, bucket);
-  }
-  return [...buckets.values()].map(bucket => {
-    const amounts = bucket.rows.map(row => Number(row.amount_cents));
-    const sum = amounts.reduce((total, amount) => total + amount, 0);
-    const values: Record<Aggregate, number> = {
-      sum,
-      count: amounts.length,
-      avg: amounts.length ? Math.trunc(sum / amounts.length) : 0,
-      min: amounts.length ? Math.min(...amounts) : 0,
-      max: amounts.length ? Math.max(...amounts) : 0,
-    };
-    return { ...bucket.values, ...Object.fromEntries(aggregates.map(aggregate => [aggregate, values[aggregate]])) };
-  });
-};
-
-const compareValues = (left: unknown, right: unknown) => {
-  if (left === right) return 0;
-  if (left === null || left === undefined) return -1;
-  if (right === null || right === undefined) return 1;
-  return left < right ? -1 : 1;
-};
 
 const canonicalSubAny = (value: string): string | null => {
   for (const category of CATEGORIES) {
@@ -217,58 +184,45 @@ const runRecordQuery = async (
   const groups = enumArray<string>(args.group_by, new Set(Object.keys(groupSql)), "group_by");
   const aggregates = enumArray<Aggregate>(args.select, AGGREGATES, "select");
   if (groups.length && !aggregates.length) aggregates.push("sum");
-  const noteLike = optionalString(whereRaw.note_like, "note_like");
-  const sourceLike = optionalString(whereRaw.source_like, "source_like");
-  const usesTextSearch = Boolean(noteLike || sourceLike);
-  const columns = groups.length || aggregates.length
-    ? [...groups.map(group => `${groupSql[group as keyof typeof groupSql]} AS ${group}`), ...aggregates.map(aggregate => `${AGG_SQL[aggregate]} AS ${aggregate}`)]
-    : table === "expenses"
-      ? ["id", "date", "amount_cents", "category", "subcategory", "source", "note"]
-      : ["id", "date", "amount_cents", "source", "note"];
+  const rawColumns = ["id", "date", "amount_cents", "source", "note"];
+  if (table === "expenses") rawColumns.push("category", "subcategory");
+  const columns = aggregates.length
+    ? [...groups.map(group => `${groupSql[group as keyof typeof groupSql]} AS ${group}`),
+       ...aggregates.map(aggregate => `${AGG_SQL[aggregate]} AS ${aggregate}`)]
+    : rawColumns;
+  const order = record(args.order_by, "order_by");
+  allowOnly(order, ORDER_KEYS, "order_by");
+  const col = optionalString(order.col, "order_by.col");
+  const dir = optionalString(order.dir, "order_by.dir");
+  if (!col && dir) throw new Error("order_by.col is required");
+  if (dir && dir !== "asc" && dir !== "desc") throw new Error("order_by.dir must be asc or desc");
+  const selected = aggregates.length ? [...groups, ...aggregates] : rawColumns;
+  if (col && !selected.includes(col)) throw new Error("order_by.col must be present in the query result");
+  const limit = Math.min(MAX_LIMIT, Math.max(1, optionalInteger(args.limit, "limit") ?? DEFAULT_LIMIT));
+
+  const text = normalized(optionalString(whereRaw.text_like, "text_like") ?? "");
+  const note = normalized(optionalString(whereRaw.note_like, "note_like") ?? "");
+  const source = normalized(optionalString(whereRaw.source_like, "source_like") ?? "");
+  if (text || note || source) {
+    // SQLite's lower() only handles ASCII. Match only the text in JS, then let SQL
+    // use exactly the same ordering, limits and aggregations as other queries.
+    const candidates = await database.prepare(`SELECT id, source, note FROM ${table} WHERE ${where.join(" AND ")}`)
+      .bind(...params).all<{ id: number; source: string | null; note: string | null }>();
+    const matches = candidates.results.filter(row => {
+      const n = normalized(row.note ?? "");
+      const s = normalized(row.source ?? "");
+      return n.includes(note) && s.includes(source) && (n.includes(text) || s.includes(text));
+    });
+    where.push("id IN (SELECT value FROM json_each(?))");
+    params.push(JSON.stringify(matches.map(row => row.id)));
+  }
 
   let sql = `SELECT ${columns.join(", ")} FROM ${table} WHERE ${where.join(" AND ")}`;
   if (groups.length) sql += ` GROUP BY ${groups.join(", ")}`;
-  const order = record(args.order_by, "order_by");
-  allowOnly(order, ORDER_KEYS, "order_by");
-  const orderColumn = optionalString(order.col, "order_by.col");
-  const allowedOrders = table === "expenses" ? EXPENSE_ORDERS : COMMON_ORDERS;
-  const direction = optionalString(order.dir, "order_by.dir");
-  if (!orderColumn && direction) throw new Error("order_by.col is required");
-  if (direction && direction !== "asc" && direction !== "desc") throw new Error("order_by.dir must be asc or desc");
-  if (orderColumn) {
-    if (!allowedOrders.has(orderColumn)) throw new Error("order_by.col contains an invalid value");
-    const outputColumns = groups.length || aggregates.length
-      ? new Set([...groups, ...aggregates])
-      : new Set(table === "expenses"
-        ? ["id", "date", "amount_cents", "category", "subcategory", "source", "note"]
-        : ["id", "date", "amount_cents", "source", "note"]);
-    if (!outputColumns.has(orderColumn)) throw new Error("order_by.col must be present in the query result");
-    if (!usesTextSearch) sql += ` ORDER BY ${orderColumn} ${direction === "asc" ? "ASC" : "DESC"}`;
-  } else if (!groups.length) {
-    if (!usesTextSearch) sql += " ORDER BY date DESC, id DESC";
-  }
-  const requestedLimit = optionalInteger(args.limit, "limit") ?? DEFAULT_LIMIT;
-  const limit = Math.min(Math.max(1, requestedLimit), MAX_LIMIT);
-  if (!usesTextSearch) {
-    sql += " LIMIT ?";
-    params.push(limit);
-  } else {
-    const rawColumns = table === "expenses"
-      ? ["id", "date", "amount_cents", "category", "subcategory", "source", "note"]
-      : ["id", "date", "amount_cents", "source", "note"];
-    sql = `SELECT ${rawColumns.join(", ")} FROM ${table} WHERE ${where.join(" AND ")}`;
-  }
-  const result = await database.prepare(sql).bind(...params).all();
-  if (!usesTextSearch) return { rows: result.results };
-
-  let rows = (result.results as Record<string, unknown>[]).filter(row => textMatches(row, noteLike, sourceLike));
-  if (groups.length || aggregates.length) rows = aggregateRows(rows, groups, aggregates);
-  if (orderColumn) {
-    rows.sort((left, right) => compareValues(left[orderColumn], right[orderColumn]) * (direction === "asc" ? 1 : -1));
-  } else if (!groups.length && !aggregates.length) {
-    rows.sort((left, right) => compareValues(right.date, left.date) || compareValues(right.id, left.id));
-  }
-  return { rows: rows.slice(0, limit) };
+  if (col) sql += ` ORDER BY ${col} ${dir === "asc" ? "ASC" : "DESC"}`;
+  else if (!aggregates.length) sql += " ORDER BY date DESC, id DESC";
+  const { results } = await database.prepare(sql + " LIMIT ?").bind(...params, limit + 1).all();
+  return { rows: results.slice(0, limit), truncated: results.length > limit };
 };
 
 export const runExpenseQuery = (database: D1Database, userId: number, args: unknown) =>
@@ -280,32 +234,89 @@ export const runIncomeQuery = (database: D1Database, userId: number, args: unkno
 export const runCashflowQuery = async (database: D1Database, userId: number, argsValue: unknown) => {
   const args = record(argsValue, "query");
   allowOnly(args, CASHFLOW_KEYS, "query");
-  const dateFrom = optionalString(args.date_from, "date_from");
-  const dateTo = optionalString(args.date_to, "date_to");
-  if (dateFrom && !isIsoDate(dateFrom)) throw new Error("date_from must be a valid YYYY-MM-DD date");
-  if (dateTo && !isIsoDate(dateTo)) throw new Error("date_to must be a valid YYYY-MM-DD date");
+  const { from, to } = dateRange(args);
   if (args.group_by !== undefined && args.group_by !== "month") throw new Error("group_by must be month");
-  const branch = (table: "incomes" | "expenses") => {
-    const where = ["user_id = ?"];
-    const params: (string | number)[] = [userId];
-    if (dateFrom) { where.push("date >= ?"); params.push(dateFrom); }
-    if (dateTo) { where.push("date <= ?"); params.push(dateTo); }
-    return { sql: `SELECT date, amount_cents FROM ${table} WHERE ${where.join(" AND ")}`, params };
-  };
-  const incomes = branch("incomes");
-  const expenses = branch("expenses");
   const grouped = args.group_by === "month";
-  const sql = `WITH movements AS (
-    SELECT date, amount_cents AS income_cents, 0 AS expense_cents FROM (${incomes.sql})
-    UNION ALL
-    SELECT date, 0 AS income_cents, amount_cents AS expense_cents FROM (${expenses.sql})
-  )
-  SELECT ${grouped ? "substr(date, 1, 7) AS month," : ""}
-    COALESCE(SUM(income_cents), 0) AS income_cents,
-    COALESCE(SUM(expense_cents), 0) AS expense_cents,
-    COALESCE(SUM(income_cents), 0) - COALESCE(SUM(expense_cents), 0) AS net_cents
-  FROM movements
-  ${grouped ? "GROUP BY month ORDER BY month" : ""}`;
-  const result = await database.prepare(sql).bind(...incomes.params, ...expenses.params).all();
-  return { rows: result.results };
+  const sql = `SELECT ${grouped ? "substr(date,1,7) AS month," : ""} ${flowColumns}
+    FROM ledger WHERE user_id=? AND date BETWEEN ? AND ?
+    ${grouped ? "GROUP BY month ORDER BY month" : ""}`;
+  const { results } = await database.prepare(sql).bind(userId, from ?? "", to ?? "9999-12-31").all<CashTotals>();
+  return { rows: results.map(r => ({
+    ...r, net_cents: r.income_cents - r.expense_cents, cash_change_cents: cashChange(r),
+  })) };
+};
+
+export class AmbiguousName extends Clarify {
+  partial: string;
+  names: string[];
+  constructor(partial: string, names: string[]) {
+    super("Which person?");
+    this.partial = partial;
+    this.names = names;
+  }
+}
+
+export const runDebtQuery = async (
+  db: D1Database, userId: number, input: unknown, today: string, selected?: { name: string; person: string },
+) => {
+  const args = record(input, "query");
+  allowOnly(args, new Set(["person", "date_from", "date_to"]), "query");
+  const { from, to = today } = dateRange(args);
+  let person = optionalString(args.person, "person")?.trim();
+  if (from && !person) throw new Error("Specify a person to see history");
+  if (!person) return { open: (await balances(db, userId, to)).results, events: [] };
+  if (selected && personKey(person) === personKey(selected.name)) person = selected.person;
+  else {
+    const names = await historyNames(db, userId, person, to);
+    if (names.length > 1) throw new AmbiguousName(person, names);
+    if (!names.length) return { open: [], events: [] };
+    person = names[0];
+  }
+  const [open, events] = await Promise.all([balances(db, userId, to, person), history(db, userId, person, to, from)]);
+  return { open: open.results, events: events.results };
+};
+
+export const calculate = (input: unknown) => {
+  const args = record(input, "calculation");
+  allowOnly(args, new Set(["operation", "values"]), "calculation");
+  const values = args.values;
+  if (!Array.isArray(values) || !values.length || !values.every(Number.isFinite)) throw new Error("Supply numbers");
+  const [a, b] = values;
+  if (args.operation === "subtract" && values.length < 2) throw new Error("Supply at least two numbers");
+  if (!["sum", "mean", "subtract"].includes(String(args.operation)) && values.length !== 2) throw new Error("Supply two numbers");
+  let value: number;
+  switch (args.operation) {
+    case "sum": value = values.reduce((x, y) => x + y, 0); break;
+    case "mean": value = values.reduce((x, y) => x + y, 0) / values.length; break;
+    case "subtract": value = values.reduce((x, y) => x - y); break;
+    case "multiply": value = a * b; break;
+    case "divide": value = a / b; break;
+    case "percent": value = a / b * 100; break;
+    case "percent_change": value = (b - a) / Math.abs(a) * 100; break;
+    default: throw new Error("Unknown operation");
+  }
+  if (!Number.isFinite(value)) throw new Error("Undefined result, check the denominator");
+  return { value: Number(value.toFixed(2)) };
+};
+
+// Average across all baseline months, including zero-spend months and categories that disappeared.
+export const compareSpending = async (db: D1Database, userId: number, input: unknown, today: string) => {
+  const args = record(input, "comparison");
+  allowOnly(args, new Set(["month", "prior_months", "same_day"]), "comparison");
+  const month = optionalString(args.month, "month") ?? today.slice(0, 7);
+  const count = optionalInteger(args.prior_months, "prior_months") ?? 3;
+  if (!isIsoDate(month + "-01") || month > today.slice(0, 7) || count < 1 || count > 12) throw new Error("Check month and prior_months");
+  if (args.same_day !== undefined && typeof args.same_day !== "boolean") throw new Error("same_day must be a boolean");
+  const day = args.same_day && month === today.slice(0, 7) ? today.slice(8) : "31";
+  const { results } = await db.prepare(`WITH groups AS (
+    SELECT subcategory,
+      SUM(CASE WHEN date>=?2 THEN amount_cents ELSE 0 END) AS current_cents,
+      ROUND(SUM(CASE WHEN date<?2 THEN amount_cents ELSE 0 END) * 1.0 / ?3) AS average_cents
+    FROM expenses WHERE user_id=?1 AND date>=?4 AND date<?5 AND date<=?6 AND substr(date,9,2)<=?7
+    GROUP BY subcategory)
+    SELECT *, current_cents - average_cents AS change_cents
+    FROM groups ORDER BY abs(change_cents) DESC, subcategory`)
+    .bind(userId, month + "-01", count, shiftMonth(month, -count) + "-01", shiftMonth(month, 1) + "-01", today, day)
+    .all();
+  return { rows: results };
 };

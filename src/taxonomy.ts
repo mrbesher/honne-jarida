@@ -18,11 +18,6 @@ export type Category = keyof typeof TAXONOMY;
 
 export const CATEGORIES = Object.keys(TAXONOMY) as Category[];
 
-export const isCategory = (s: string): s is Category => s in TAXONOMY;
-
-export const isSubcategory = (cat: Category, sub: string): boolean =>
-  (TAXONOMY[cat] as readonly string[]).includes(sub);
-
 export const canonicalCategory = (s: string): Category | null => {
   const lower = s.toLowerCase();
   return CATEGORIES.find(k => k.toLowerCase() === lower) ?? null;
@@ -32,3 +27,7 @@ export const canonicalSubcategory = (cat: Category, s: string): string | null =>
   const lower = s.toLowerCase();
   return (TAXONOMY[cat] as readonly string[]).find(sub => sub.toLowerCase() === lower) ?? null;
 };
+
+export const taxonomyBlock = Object.entries(TAXONOMY)
+  .map(([category, subs]) => `  ${category}: ${subs.join(", ")}`)
+  .join("\n");

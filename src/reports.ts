@@ -1,26 +1,17 @@
 import * as db from "./db.ts";
-import { localDate } from "./time.ts";
+import { localDate, shiftMonth, shiftDate } from "./time.ts";
+import { debtSummary } from "./debts.ts";
+import { money, signedMoney } from "./money.ts";
 
 const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
-const LUMPY_SUBCATEGORIES = new Set([
+const LUMPY_SUBCATEGORIES = [
   "Rent/Mortgage", "Insurance", "Tuition & Fees", "Taxes", "Debt Repayment", "Savings & Investments",
-]);
+];
 
 type ReportUser = Pick<db.User, "id" | "currency"> & { timezone: string };
 type ChartView = { url: string; caption: string } | { text: string };
 
 export const validMonth = (value: string): boolean => MONTH_RE.test(value);
-
-const shiftMonth = (ym: string, delta: number): string => {
-  const [year, month] = ym.split("-").map(Number);
-  return new Date(Date.UTC(year, month - 1 + delta, 1)).toISOString().slice(0, 7);
-};
-
-const shiftDate = (date: string, days: number): string => {
-  const shifted = new Date(`${date}T00:00:00Z`);
-  shifted.setUTCDate(shifted.getUTCDate() + days);
-  return shifted.toISOString().slice(0, 10);
-};
 
 const monthName = (ym: string): string => {
   const [year, month] = ym.split("-").map(Number);
@@ -33,47 +24,43 @@ const period = (ym: string, today: string) => ({
   before: ym === today.slice(0, 7) ? shiftDate(today, 1) : `${shiftMonth(ym, 1)}-01`,
 });
 
-const money = (cents: number, currency: string) => `${(cents / 100).toFixed(2)} ${currency}`;
-
-const signedMoney = (cents: number, currency: string) =>
-  `${cents >= 0 ? "+" : "-"}${money(Math.abs(cents), currency)}`;
-
 const percentage = (part: number, total: number) => {
   const value = total ? Math.round(part / total * 1000) / 10 : 0;
   return `${Number.isInteger(value) ? value.toFixed(0) : value.toFixed(1)}%`;
 };
 
-const isLumpy = (row: { subcategory: string; amount_cents: number }, cutoff: number) =>
-  LUMPY_SUBCATEGORIES.has(row.subcategory) || row.amount_cents >= cutoff;
-
-const pace = async (database: D1Database, user: ReportUser, today: string) => {
+const spendingPace = async (database: D1Database, user: ReportUser, today: string) => {
   const ym = today.slice(0, 7);
-  const { results: recent } = await database.prepare(
-    "SELECT amount_cents FROM expenses WHERE user_id=? AND date >= ? AND date <= ? ORDER BY amount_cents"
-  ).bind(user.id, shiftDate(today, -90), today).all<{ amount_cents: number }>();
-  const cutoff = recent.length ? recent[Math.floor(recent.length * 0.9)].amount_cents : Infinity;
-  const { results: monthRows } = await database.prepare(
-    "SELECT subcategory, amount_cents FROM expenses WHERE user_id=? AND date >= ? AND date <= ?"
-  ).bind(user.id, `${ym}-01`, today).all<{ subcategory: string; amount_cents: number }>();
-  const nonLumpy = monthRows.filter(row => !isLumpy(row, cutoff));
-  if (nonLumpy.length < 5) return null;
-  const actualLumpy = monthRows
-    .filter(row => isLumpy(row, cutoff))
-    .reduce((sum, row) => sum + row.amount_cents, 0);
-
-  const { results: priorRows } = await database.prepare(
-    "SELECT subcategory, amount_cents FROM expenses WHERE user_id=? AND date >= ? AND date < ?"
-  ).bind(user.id, `${shiftMonth(ym, -6)}-01`, `${ym}-01`).all<{ subcategory: string; amount_cents: number }>();
-  const avgLumpy = Math.round(
-    priorRows.filter(row => isLumpy(row, cutoff)).reduce((sum, row) => sum + row.amount_cents, 0) / 6,
-  );
-  const day = Number(today.slice(8, 10));
-  const [year, month] = ym.split("-").map(Number);
-  const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
-  const nonLumpyCents = nonLumpy.reduce((sum, row) => sum + row.amount_cents, 0);
-  const projected = Math.max(avgLumpy, actualLumpy) + Math.round(nonLumpyCents / day * daysInMonth);
-  const average = await db.expectedMonthlyBurn(database, user.id, 3, ym);
-  return { projected, average };
+  const { results } = await database.prepare(
+    `WITH recent AS (
+       SELECT amount_cents FROM expenses WHERE user_id=?1 AND date BETWEEN ?2 AND ?3
+     ), cutoff AS (
+       SELECT amount_cents FROM recent ORDER BY amount_cents LIMIT 1 OFFSET (SELECT COUNT(*) * 9 / 10 FROM recent)
+     ), purchases AS (
+       SELECT substr(date, 1, 7) AS month, amount_cents,
+         subcategory IN (SELECT value FROM json_each(?4))
+         OR amount_cents >= (SELECT amount_cents FROM cutoff) AS lumpy
+       FROM expenses WHERE user_id=?1 AND date BETWEEN ?5 AND ?3
+     )
+     SELECT month, SUM(amount_cents) AS total, SUM(lumpy) AS large_count,
+       COUNT(*) AS count, SUM(amount_cents * lumpy) AS large
+     FROM purchases GROUP BY month`
+  ).bind(user.id, shiftDate(today, -90), today, JSON.stringify(LUMPY_SUBCATEGORIES), shiftMonth(ym, -12) + "-01")
+    .all<{ month: string; total: number; count: number; large_count: number; large: number }>();
+  const byMonth = new Map(results.map(row => [row.month, row]));
+  const past = Array.from({ length: 12 }, (_, i) => byMonth.get(shiftMonth(ym, i - 12)));
+  const weighted = (months: number) => {
+    const sum = past.slice(-months).reduce((total, row, i) => total + (row?.total ?? 0) * (i + 1), 0);
+    return sum / (months * (months + 1) / 2);
+  };
+  const burn = weighted(12);
+  const current = byMonth.get(ym);
+  if (!current || current.count - current.large_count < 5) return { burn };
+  const averageLarge = Math.round(past.slice(-6).reduce((sum, row) => sum + (row?.large ?? 0), 0) / 6);
+  const [year, month, day] = today.split("-").map(Number);
+  const days = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  const projected = Math.max(averageLarge, current.large) + Math.round((current.total - current.large) / day * days);
+  return { burn, projected, average: weighted(3) };
 };
 
 export const cashOverview = async (database: D1Database, user: ReportUser, requestedMonth?: string, now = new Date()) => {
@@ -81,39 +68,38 @@ export const cashOverview = async (database: D1Database, user: ReportUser, reque
   const currentYm = today.slice(0, 7);
   const ym = requestedMonth ?? currentYm;
   const { from, before } = period(ym, today);
-  const [through, month, top] = await Promise.all([
-    db.cashTotalsBefore(database, user.id, before),
-    db.cashTotalsBetween(database, user.id, from, before),
-    db.topSubcategoriesBetween(database, user.id, from, before, 5),
-  ]);
-  const balance = through.income_cents - through.expense_cents;
-  const net = month.income_cents - month.expense_cents;
   const current = ym === currentYm;
+  const [through, month, top, debts, pace] = await Promise.all([
+    db.cashTotals(database, user.id, before),
+    db.cashTotals(database, user.id, before, from),
+    db.topSubcategoriesBetween(database, user.id, from, before, 5),
+    debtSummary(database, user, shiftDate(before, -1), today),
+    current ? spendingPace(database, user, today) : null,
+  ]);
+  const balance = db.cashChange(through);
   const lines = [
     `${current ? "Balance" : `Balance through ${ym}`}: ${money(balance, user.currency)}`,
-    `${money(through.income_cents, user.currency)} income - ${money(through.expense_cents, user.currency)} expenses`,
+    ...(debts ? [debts] : []),
     "",
     `${monthName(ym)}${current ? ` through ${today}` : ""}`,
-    `Income: ${money(month.income_cents, user.currency)}`,
-    `Expenses: ${money(month.expense_cents, user.currency)}`,
-    `Net: ${signedMoney(net, user.currency)}`,
+    `Income: ${money(month.income_cents, user.currency)} · Expenses: ${money(month.expense_cents, user.currency)}`,
+    `Net: ${signedMoney(month.income_cents - month.expense_cents, user.currency)}`,
   ];
+  if (month.debt_cash_cents) {
+    lines.push(`Loan transfers: ${signedMoney(month.debt_cash_cents, user.currency)}`,
+      `Cash change: ${signedMoney(db.cashChange(month), user.currency)}`);
+  }
 
-  if (current) {
-    const [burn, paceData] = await Promise.all([
-      db.expectedMonthlyBurn(database, user.id, 12, ym),
-      pace(database, user, today),
-    ]);
-    const runway = burn > 0 ? Math.max(0, balance / burn).toFixed(1) + " months" : "infinite";
-    lines.push(
-      "",
-      `Burn: ${money(Math.round(burn), user.currency)}/month`,
-      `Runway: ${runway}`,
-    );
-    if (paceData) {
-      const delta = paceData.projected - paceData.average;
+  if (pace) {
+    const { burn } = pace;
+    if (burn > 0) {
+      const runway = Math.max(0, balance / burn).toFixed(1);
+      lines.push(`Burn: ${money(Math.round(burn), user.currency)}/month · Runway: ${runway} months`);
+    }
+    if (pace.projected !== undefined) {
+      const delta = pace.projected - pace.average;
       lines.push(
-        `Projected expenses: ${money(paceData.projected, user.currency)} (${signedMoney(delta, user.currency)} vs 3-month average)`,
+        `Projected expenses: ${money(pace.projected, user.currency)} (${signedMoney(delta, user.currency)} vs 3-month average)`,
       );
     }
   }
@@ -157,17 +143,18 @@ const trajectoryChart = async (database: D1Database, user: ReportUser, today: st
   const from = `${months[0]}-01`;
   const before = shiftDate(today, 1);
   const [opening, flow] = await Promise.all([
-    db.cashTotalsBefore(database, user.id, from),
+    db.cashTotals(database, user.id, from),
     db.monthlyCashflowBetween(database, user.id, from, before),
   ]);
   const byMonth = new Map(flow.results.map(row => [row.ym, row]));
   const incomes = months.map(ym => byMonth.get(ym)?.income_cents ?? 0);
   const expenses = months.map(ym => byMonth.get(ym)?.expense_cents ?? 0);
-  if (![...incomes, ...expenses].some(Boolean)) return { text: "No income or expenses in the last 12 months." };
+  const transfers = months.map(ym => byMonth.get(ym)?.debt_cash_cents ?? 0);
+  if (![...incomes, ...expenses, ...transfers].some(Boolean)) return { text: "No cash movements in the last 12 months." };
 
-  let balance = opening.income_cents - opening.expense_cents;
-  const balances = months.map((_, index) => balance += incomes[index] - expenses[index]);
-  const net = incomes.reduce((sum, value, index) => sum + value - expenses[index], 0);
+  let balance = db.cashChange(opening);
+  const balances = months.map((_, index) => balance += incomes[index] - expenses[index] + transfers[index]);
+  const net = balance - db.cashChange(opening);
   const labels = months.map((ym, index) => `${monthName(ym).slice(0, 3)}${index === months.length - 1 ? "*" : ""}`);
   const incomeColors = months.map((_, index) => index === months.length - 1 ? "rgba(22, 163, 74, 0.38)" : "rgba(22, 163, 74, 0.82)");
   const expenseColors = months.map((_, index) => index === months.length - 1 ? "rgba(239, 68, 68, 0.38)" : "rgba(239, 68, 68, 0.78)");
@@ -178,6 +165,7 @@ const trajectoryChart = async (database: D1Database, user: ReportUser, today: st
       datasets: [
         { type: "bar", label: `Income (${user.currency})`, data: incomes.map(v => v / 100), backgroundColor: incomeColors, borderRadius: 4, yAxisID: "flow" },
         { type: "bar", label: `Expenses (${user.currency})`, data: expenses.map(v => -v / 100), backgroundColor: expenseColors, borderRadius: 4, yAxisID: "flow" },
+        ...(transfers.some(Boolean) ? [{ type: "bar", label: "Loan transfers", data: transfers.map(v => v / 100), backgroundColor: "#e5a331", yAxisID: "flow" }] : []),
         { type: "line", label: `Balance (${user.currency})`, data: balances.map(v => v / 100), borderColor: "#2563eb", backgroundColor: "#2563eb", borderWidth: 3, pointRadius: 3, tension: 0.25, yAxisID: "balance" },
       ],
     },

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { chatWithTools, extract } from "../src/llm.ts";
+import { chatWithTools } from "../src/llm.ts";
+import { extract } from "../src/extract.ts";
 
 const completion = (transactions: unknown[]) => new Response(JSON.stringify({
   choices: [{ message: { content: JSON.stringify({ transactions }) } }],
@@ -113,6 +114,7 @@ test("converts foreign income via Frankfurter v2 and preserves the original amou
       amount_cents: 8500,
       source: "Freelance",
       note: "Project payment (100.00 USD)",
+      original: { currency: "USD", amount_cents: 10000, note: "Project payment" },
     }]);
     assert.equal(urls[1], "https://api.frankfurter.dev/v2/rates?base=USD&quotes=EUR&date=2026-07-20");
   } finally {
@@ -137,7 +139,7 @@ test("uses latest endpoints for today and falls back from Frankfurter v2 to Hexa
       note: "Coffee",
     }]);
     if (href.includes("frankfurter.dev")) throw new Error("network error");
-    return new Response(JSON.stringify({ status_code: 200, data: { base: "SAR", target: "EUR", mid: 25, unit: 100 } }), {
+    return new Response(JSON.stringify({ status_code: 200, data: { base: "SAR", target: "EUR", timestamp: "2026-12-22T00:00:00Z", mid: 25, unit: 100 } }), {
       status: 200,
       headers: { "Content-Type": "application/json" },
     });
@@ -272,4 +274,41 @@ test("tool chat gets eight query rounds plus a final synthesis", async () => {
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("split receipts use integer cents, creating loans only for explicit IOUs", async t => {
+  const receipt = { kind: "expense", date: "2026-11-01", amount: 20.1, currency: "EUR",
+    category: "Essentials", subcategory: "Groceries" };
+  const split = { type: "their_share", amount: 6.05, currency: "EUR", person: "Sam" };
+  t.mock.method(globalThis, "fetch", async () => completion([{ ...receipt, split }]));
+  const read = () => extract("token", "data:image/jpeg;base64,abc", "split", "2026-11-01", "EUR");
+  assert.deepEqual((await read()).map(e => e.amount_cents), [1405]);
+  split.type = "my_share";
+  assert.deepEqual((await read()).map(e => e.amount_cents), [605]);
+  split.type = "i_covered";
+  assert.deepEqual((await read()).map(e => [e.kind, e.amount_cents]), [["expense", 1405], ["lend", 605]]);
+  split.type = "they_covered";
+  assert.deepEqual((await read()).map(e => [e.kind, e.amount_cents]), [["expense", 2010], ["borrow", 605]]);
+  split.amount = 21;
+  await assert.rejects(read, /exceeds/);
+});
+
+test("times out to a second model and ignores stale or mismatched exchange quotes", async t => {
+  const models: string[] = [];
+  t.mock.method(globalThis, "fetch", async (input: string, init: RequestInit) => {
+    assert.ok(init.signal);
+    if (input.includes("huggingface.co")) {
+      models.push(JSON.parse(String(init.body)).model);
+      if (models.length === 1) throw new DOMException("timeout", "TimeoutError");
+      return completion([{ kind: "income", date: "2026-05-01", amount: 10, currency: "USD" }]);
+    }
+    if (input.includes("frankfurter")) return Response.json([{ date: "2026-05-01", base: "CAD", quote: "EUR", rate: 3 }]);
+    if (input.includes("hexarate")) return Response.json({ status_code: 200, data: {
+      base: "USD", target: "EUR", mid: 3, unit: 1, timestamp: "2026-04-15T00:00:00Z",
+    } });
+    return Response.json({ date: "2026-05-01", usd: { eur: 0.9 } });
+  });
+  const result = await extract("token", null, "refund 10 USD", "2026-06-01", "EUR");
+  assert.notEqual(models[0], models[1]);
+  assert.equal(result[0].amount_cents, 900);
 });

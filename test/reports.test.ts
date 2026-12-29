@@ -1,52 +1,11 @@
 import assert from "node:assert/strict";
-import { DatabaseSync } from "node:sqlite";
+import { database } from "./database.ts";
 import test from "node:test";
 import { cashOverview, chartView, validMonth } from "../src/reports.ts";
 import { localDate } from "../src/time.ts";
 
-const database = () => {
-  const sqlite = new DatabaseSync(":memory:");
-  sqlite.exec(`
-    CREATE TABLE expenses (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      user_id INTEGER NOT NULL,
-      date TEXT NOT NULL,
-      amount_cents INTEGER NOT NULL,
-      category TEXT NOT NULL,
-      subcategory TEXT NOT NULL,
-      source TEXT,
-      note TEXT,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-    CREATE TABLE incomes (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      user_id INTEGER NOT NULL,
-      date TEXT NOT NULL,
-      amount_cents INTEGER NOT NULL,
-      source TEXT,
-      note TEXT,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-  `);
-  const expand = (sql: string, params: unknown[]) => {
-    const indices: number[] = [];
-    const expanded = sql.replace(/\?(\d+)/g, (_, n) => {
-      indices.push(Number(n) - 1);
-      return "?";
-    });
-    return { sql: expanded, params: indices.length ? indices.map(i => params[i]) : params };
-  };
-  const db = {
-    prepare: (sql: string) => ({
-      bind: (...params: unknown[]) => {
-        const bound = expand(sql, params);
-        return {
-          first: () => sqlite.prepare(bound.sql).get(...bound.params) ?? null,
-          all: () => ({ results: sqlite.prepare(bound.sql).all(...bound.params) }),
-        };
-      },
-    }),
-  } as unknown as D1Database;
+const reportDatabase = () => {
+  const { db, sqlite } = database();
   const income = (userId: number, date: string, cents: number) =>
     sqlite.prepare("INSERT INTO incomes (user_id, date, amount_cents) VALUES (?, ?, ?)").run(userId, date, cents);
   const expense = (userId: number, date: string, cents: number, category: string, subcategory: string) =>
@@ -70,7 +29,7 @@ test("uses each user's calendar date and validates report months", () => {
 });
 
 test("cash overview uses exact cutoffs and top five subcategory percentages", async () => {
-  const { db, income, expense } = database();
+  const { db, income, expense } = reportDatabase();
   income(1, "2026-06-10", 200_000);
   expense(1, "2026-06-11", 50_000, "Essentials", "Rent/Mortgage");
   income(1, "2026-07-20", 300_000);
@@ -103,7 +62,7 @@ test("cash overview uses exact cutoffs and top five subcategory percentages", as
 });
 
 test("cash overview omits projected expenses with fewer than five non-lumpy datapoints", async () => {
-  const { db, income, expense } = database();
+  const { db, income, expense } = reportDatabase();
   income(1, "2026-07-01", 300_000);
   expense(1, "2026-06-01", 50_000, "Essentials", "Rent/Mortgage");
   expense(1, "2026-07-10", 40_000, "Essentials", "Groceries");
@@ -118,7 +77,7 @@ test("cash overview omits projected expenses with fewer than five non-lumpy data
 });
 
 test("projected expenses uses max of average and actualized lumpy", async () => {
-  const { db, income, expense } = database();
+  const { db, income, expense } = reportDatabase();
   income(1, "2026-07-01", 500_000);
   expense(1, "2026-06-01", 50_000, "Essentials", "Rent/Mortgage");
   expense(1, "2026-07-05", 80_000, "Essentials", "Rent/Mortgage");
@@ -134,7 +93,7 @@ test("projected expenses uses max of average and actualized lumpy", async () => 
 });
 
 test("cash trajectory fills months, negates expenses, and carries opening balance", async () => {
-  const { db, income, expense } = database();
+  const { db, income, expense } = reportDatabase();
   income(1, "2025-07-01", 100_000);
   expense(1, "2025-07-02", 20_000, "Essentials", "Groceries");
   income(1, "2025-08-10", 10_000);
@@ -159,7 +118,7 @@ test("cash trajectory fills months, negates expenses, and carries opening balanc
 });
 
 test("spending chart chooses five pairs, groups Other, and compares complete months", async () => {
-  const { db, expense } = database();
+  const { db, expense } = reportDatabase();
   const pairs = [
     ["Essentials", "Groceries"],
     ["Eating Out", "Restaurant"],
@@ -187,7 +146,7 @@ test("spending chart chooses five pairs, groups Other, and compares complete mon
 });
 
 test("spending caption finds pair changes hidden inside Other", async () => {
-  const { db, expense } = database();
+  const { db, expense } = reportDatabase();
   const stable = [
     ["Essentials", "Groceries"],
     ["Eating Out", "Restaurant"],

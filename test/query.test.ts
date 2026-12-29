@@ -1,28 +1,7 @@
 import assert from "node:assert/strict";
-import { DatabaseSync } from "node:sqlite";
+import { database } from "./database.ts";
 import test from "node:test";
-import { runCashflowQuery, runExpenseQuery, runIncomeQuery } from "../src/query.ts";
-
-const database = () => {
-  const sqlite = new DatabaseSync(":memory:");
-  sqlite.exec(`
-    CREATE TABLE expenses (
-      id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, date TEXT NOT NULL,
-      amount_cents INTEGER NOT NULL, category TEXT NOT NULL, subcategory TEXT NOT NULL,
-      source TEXT, note TEXT
-    );
-    CREATE TABLE incomes (
-      id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, date TEXT NOT NULL,
-      amount_cents INTEGER NOT NULL, source TEXT, note TEXT
-    );
-  `);
-  const db = {
-    prepare: (sql: string) => ({
-      bind: (...params: unknown[]) => ({ all: () => ({ results: sqlite.prepare(sql).all(...params) }) }),
-    }),
-  } as unknown as D1Database;
-  return { sqlite, db };
-};
+import { calculate, compareSpending, runCashflowQuery, runExpenseQuery, runIncomeQuery } from "../src/query.ts";
 
 test("income search is user-scoped, case-insensitive, and literal", async () => {
   const { sqlite, db } = database();
@@ -103,12 +82,27 @@ test("cashflow calculates totals and monthly net without model arithmetic", asyn
   sqlite.prepare("INSERT INTO incomes (user_id, date, amount_cents, source) VALUES (?, ?, ?, ?)")
     .run(2, "2026-07-01", 99_000_000, "Other user");
 
-  assert.deepEqual((await runCashflowQuery(db, 1, {})).rows.map(row => ({ ...row })), [{ income_cents: 410_000, expense_cents: 110_000, net_cents: 300_000 }]);
+  assert.deepEqual((await runCashflowQuery(db, 1, {})).rows.map(row => ({ ...row })), [{ income_cents: 410_000, expense_cents: 110_000, net_cents: 300_000, debt_cash_cents: 0, cash_change_cents: 300_000 }]);
   assert.deepEqual((await runCashflowQuery(db, 1, { group_by: "month" })).rows.map(row => ({ ...row })), [
-    { month: "2026-06", income_cents: 200_000, expense_cents: 50_000, net_cents: 150_000 },
-    { month: "2026-07", income_cents: 210_000, expense_cents: 60_000, net_cents: 150_000 },
+    { month: "2026-06", income_cents: 200_000, expense_cents: 50_000, net_cents: 150_000, debt_cash_cents: 0, cash_change_cents: 150_000 },
+    { month: "2026-07", income_cents: 210_000, expense_cents: 60_000, net_cents: 150_000, debt_cash_cents: 0, cash_change_cents: 150_000 },
   ]);
   assert.deepEqual((await runCashflowQuery(db, 1, { date_to: "2026-06-30" })).rows.map(row => ({ ...row })), [
-    { income_cents: 200_000, expense_cents: 50_000, net_cents: 150_000 },
+    { income_cents: 200_000, expense_cents: 50_000, net_cents: 150_000, debt_cash_cents: 0, cash_change_cents: 150_000 },
   ]);
+});
+
+test("comparisons include zero months and disappearing categories, with optional matching-day cutoffs", async () => {
+  const { sqlite, db } = database();
+  sqlite.exec(`INSERT INTO expenses (user_id,date,amount_cents,category,subcategory) VALUES
+    (1,'2026-03-10',3000,'Essentials','Groceries'),
+    (1,'2026-03-30',9000,'Essentials','Groceries'),
+    (1,'2026-03-04',600,'Eating Out','Cafe'),
+    (1,'2026-06-07',1800,'Essentials','Groceries'),
+    (2,'2026-06-01',5000,'Essentials','Groceries')`);
+  const result = await compareSpending(db, 1, { same_day: true }, "2026-06-10");
+  assert.deepEqual(result.rows.map(r => r.change_cents), [800, -200]);
+  assert.deepEqual((await compareSpending(db, 1, {}, "2026-06-10")).rows.map(r => r.change_cents), [-2200, -200]);
+  assert.equal(calculate({ operation: "percent_change", values: [10, 18] }).value, 80);
+  assert.throws(() => calculate({ operation: "percent_change", values: [0, 18] }), /denominator/);
 });

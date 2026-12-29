@@ -1,21 +1,14 @@
 import assert from "node:assert/strict";
-import { DatabaseSync } from "node:sqlite";
+import { database } from "./database.ts";
 import test from "node:test";
 import { ask } from "../src/ask.ts";
 
 test("ask exposes all finance tools and returns formatted cashflow results for synthesis", async () => {
-  const sqlite = new DatabaseSync(":memory:");
+  const { db, sqlite } = database();
   sqlite.exec(`
-    CREATE TABLE expenses (id INTEGER PRIMARY KEY, user_id INTEGER, date TEXT, amount_cents INTEGER, category TEXT, subcategory TEXT, source TEXT, note TEXT);
-    CREATE TABLE incomes (id INTEGER PRIMARY KEY, user_id INTEGER, date TEXT, amount_cents INTEGER, source TEXT, note TEXT);
-    INSERT INTO incomes VALUES (1, 1, '2026-07-01', 200000, 'Salary', NULL);
-    INSERT INTO expenses VALUES (1, 1, '2026-07-02', 50000, 'Essentials', 'Rent/Mortgage', NULL, NULL);
+    INSERT INTO incomes (id, user_id, date, amount_cents, source, note) VALUES (1, 1, '2026-07-01', 200000, 'Salary', NULL);
+    INSERT INTO expenses (id, user_id, date, amount_cents, category, subcategory, source, note) VALUES (1, 1, '2026-07-02', 50000, 'Essentials', 'Rent/Mortgage', NULL, NULL);
   `);
-  const database = {
-    prepare: (sql: string) => ({
-      bind: (...params: unknown[]) => ({ all: () => ({ results: sqlite.prepare(sql).all(...params) }) }),
-    }),
-  } as unknown as D1Database;
   const bodies: Record<string, unknown>[] = [];
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (_url, init) => {
@@ -30,7 +23,7 @@ test("ask exposes all finance tools and returns formatted cashflow results for s
     });
   };
   try {
-    const answer = await ask(database, "token", {
+    const answer = await ask(db, "token", {
       id: 1,
       status: "approved",
       currency: "EUR",
@@ -42,9 +35,9 @@ test("ask exposes all finance tools and returns formatted cashflow results for s
     }, "What is my balance?");
     assert.equal(answer, "Your balance is 1500.00 EUR.");
     const tools = bodies[0].tools as { function: { name: string } }[];
-    assert.deepEqual(tools.map(tool => tool.function.name), ["query_expenses", "query_incomes", "query_cashflow"]);
+    assert.deepEqual(tools.map(tool => tool.function.name), ["query_expenses", "query_incomes", "query_cashflow", "query_debts", "compare_spending", "calculate"]);
     const secondMessages = bodies[1].messages as { role: string; content: string }[];
-    assert.match(secondMessages.find(message => message.role === "tool")!.content, /"net_cents":"1500\.00 EUR"/);
+    assert.match(secondMessages.find(message => message.role === "tool")!.content, /"cash_change":"1500\.00 EUR"/);
   } finally {
     globalThis.fetch = originalFetch;
   }

@@ -1,0 +1,64 @@
+CREATE TABLE debt_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  date TEXT NOT NULL,
+  person TEXT NOT NULL,
+  person_key TEXT NOT NULL CHECK (length(person_key) > 0),
+  action TEXT NOT NULL CHECK (action IN ('lend', 'borrow', 'collect', 'repay', 'owed', 'owe')),
+  amount_cents INTEGER NOT NULL CHECK (amount_cents > 0 AND typeof(amount_cents) = 'integer'),
+  currency TEXT NOT NULL CHECK (length(currency) = 3),
+  paid_currency TEXT,
+  paid_cents INTEGER CHECK (paid_cents > 0),
+  base_cents INTEGER NOT NULL CHECK (base_cents >= 0),
+  note TEXT,
+  telegram_update_id INTEGER NOT NULL,
+  telegram_item_index INTEGER NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  direction TEXT AS (CASE WHEN action IN ('lend', 'collect', 'owed') THEN 'owed_to_me' ELSE 'i_owe' END),
+  change_cents INTEGER AS (CASE WHEN action IN ('collect', 'repay') THEN -amount_cents ELSE amount_cents END),
+  cash_cents INTEGER AS (CASE
+    WHEN action IN ('lend', 'repay') THEN -base_cents
+    WHEN action IN ('borrow', 'collect') THEN base_cents
+    ELSE 0 END),
+  CHECK ((paid_currency IS NULL) = (paid_cents IS NULL)),
+  UNIQUE (telegram_update_id, telegram_item_index)
+);
+CREATE INDEX debts_person_date ON debt_events(user_id, person_key, direction, currency, date);
+CREATE INDEX debts_user_date ON debt_events(user_id, date);
+
+CREATE VIEW debt_history AS
+SELECT *, SUM(change_cents) OVER (
+  PARTITION BY user_id, person_key, direction, currency ORDER BY date, id
+) AS remaining_cents
+FROM debt_events;
+
+-- Check every later balance too, including after a backdated payment or undo.
+CREATE TRIGGER check_repayment AFTER INSERT ON debt_events
+WHEN NEW.change_cents < 0
+BEGIN
+  SELECT RAISE(ABORT, 'debt_overpayment') FROM debt_history
+  WHERE user_id = NEW.user_id AND person_key = NEW.person_key
+    AND direction = NEW.direction AND currency = NEW.currency AND remaining_cents < 0;
+END;
+
+CREATE TRIGGER check_debt_undo AFTER DELETE ON debt_events
+WHEN OLD.change_cents > 0
+BEGIN
+  SELECT RAISE(ABORT, 'debt_overpayment') FROM debt_history
+  WHERE user_id = OLD.user_id AND person_key = OLD.person_key
+    AND direction = OLD.direction AND currency = OLD.currency AND remaining_cents < 0;
+END;
+
+CREATE VIEW ledger AS
+SELECT id, user_id, date, created_at, telegram_update_id, telegram_item_index,
+  'expense' AS kind, amount_cents, category, subcategory, source, note, NULL AS person, NULL AS currency,
+  NULL AS paid_currency, NULL AS paid_cents, 0 AS debt_cash_cents
+FROM expenses
+UNION ALL
+SELECT id, user_id, date, created_at, telegram_update_id, telegram_item_index,
+  'income', amount_cents, NULL, NULL, source, note, NULL, NULL, NULL, NULL, 0
+FROM incomes
+UNION ALL
+SELECT id, user_id, date, created_at, telegram_update_id, telegram_item_index,
+  action, amount_cents, NULL, NULL, NULL, note, person, currency, paid_currency, paid_cents, cash_cents
+FROM debt_events;

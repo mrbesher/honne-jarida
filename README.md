@@ -1,6 +1,45 @@
 # Honne Jarida
 
-Private Telegram bot for tracking income and expenses.
+Private Telegram bot for income, spending and personal loans.
+
+## Daily use
+
+| Message | Result |
+| --- | --- |
+| `/add 12.50 groceries` | Adds a purchase. Text and photos also work. |
+| `/income 50 Acme \| bonus` | Records 50 from Acme with an optional note. |
+| `/last` | Tap an ID to edit or delete. E is an expense, I is income, D is a debt event. |
+| `/edit I12 amount 60` | Corrects an income amount. The Edit button also accepts replies. |
+| `/undo` | Removes the last saved entry, even if backdated. |
+| `/cash` or `/cash 2026-03` | Shows cash on hand, outstanding loans and the month's activity. |
+| `/chart` or `/chart spending` | Shows cash history or the spending mix. |
+| `/ask Why did groceries change vs the previous 3 months?` | Runs read-only queries and calculations. |
+| `/recurring` or `/why` | Shows recurring charges or explains monthly spending. |
+
+For a shared receipt, put your share or another person's contribution in the caption. Only your portion counts as spending. Mention any amount owed to record a loan too.
+
+## Loans
+
+| Event | Cash effect | Example |
+| --- | --- | --- |
+| You lend | Out | `/lend 100 USD Alex` |
+| They pay you back | In | `/collect 25 USD Alex` |
+| You borrow | In | `/borrow 30 Sam` |
+| You pay them back | Out | `/repay 5 Sam` |
+| Existing balance owed to you | None | `/owed 50 Alex` |
+| Existing balance you owe | None | `/owe 40 Sam` |
+
+Use `/debts` for open balances and `/debts Alex` for a dated history, including settled balances. Enter each opening balance once. Loans with the same name, currency and direction share a balance.
+
+Use full names when adding a loan. For repayments, `/debts` and loan questions in `/ask`, a first or last name works when unique. If several people match, tap a name. For an unclear incoming payment from a borrower, choose repayment or income. Choices expire in 10 minutes. Cancelling leaves the whole message unsaved.
+
+Amounts default to your account currency. Add a currency after the amount or a date at the end, as in `/lend 100 USD Alex 2026-03-01`. A repayment in another currency uses the payment date's rate unless you give the agreed credit (“Alex paid me €45, clearing 50 USD”) or confirm full settlement (“Alex paid me €88 and we’re settled”). If multiple currencies could apply, name the debt currency. Repayments cannot take any dated balance below zero.
+
+Only principal is tracked. Each transfer affects cash at its own date's rate, while the balance stays in the agreed currency. An exchange-rate difference can remain in cash after settlement. For a correction, delete the mistaken event in `/last` and enter it again. Undo dependent repayments first if necessary.
+
+## Deployment
+
+For an existing database, apply only pending migrations. For a new empty database, `schema.sql` already contains the current schema.
 
 ```sh
 npm install
@@ -10,3 +49,5 @@ npx wrangler d1 migrations apply honne-jarida --remote
 npm run deploy
 WORKER_URL=https://your-worker.workers.dev ./scripts/setup-telegram.sh
 ```
+
+Use `./scripts/setup-telegram.sh --commands-only` to refresh the menu without touching the webhook. The Worker needs `HF_TOKEN`, `TG_TOKEN` and `TG_SECRET`. Register with `/register EUR Europe/Helsinki`. An admin approves with `/approve <user_id>`.
