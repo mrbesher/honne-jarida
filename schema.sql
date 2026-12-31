@@ -152,3 +152,19 @@ UNION ALL
 SELECT id, user_id, date, created_at, telegram_update_id, telegram_item_index,
   action, amount_cents, NULL, NULL, NULL, note, display_name, currency, paid_currency, paid_cents, cash_cents, person_key
 FROM debt_events JOIN debt_people USING (user_id, person_key);
+-- A deployment may connect one approved EUR account to its Ours binding.
+CREATE TABLE ours_profile (
+  slot INTEGER PRIMARY KEY CHECK(slot=1),
+  user_id INTEGER UNIQUE NOT NULL REFERENCES users(id),
+  roommate TEXT NOT NULL CHECK(length(trim(roommate))>0)
+);
+CREATE TABLE ours_links (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES ours_profile(user_id),
+  origin TEXT NOT NULL,
+  applied TEXT NOT NULL DEFAULT 'null',
+  review TEXT,
+  token TEXT UNIQUE,
+  version INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(user_id,origin)
+);

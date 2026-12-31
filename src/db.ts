@@ -1,3 +1,4 @@
+import { Clarify } from "./money.ts";
 import type { Category } from "./taxonomy.ts";
 import { personKey, type DebtEvent } from "./debts.ts";
 import type { Expense as NewExpense, Income as NewIncome } from "./extract.ts";
@@ -113,6 +114,7 @@ const tableFor = (kind: NewEntry["kind"]): Table =>
 
 // Both applying and reverting an edit require the row we showed the user to still match.
 export const changeEntry = (db: D1Database, user: number, before: Entry, after: Entry) => {
+  if ((before.telegram_update_id ?? 0) < 0) throw new Clarify("Edit this payment in Ours.");
   if (before.id !== after.id || before.kind !== after.kind) throw new Error("Mismatched edit");
   if (before.kind === "expense" || before.kind === "income") {
     if (after.kind !== "income" && after.kind !== "expense") throw new Error("Expected payment");
@@ -149,7 +151,7 @@ export const setCategoryAndSub = (db: D1Database, userId: number, id: number, ca
   db.prepare("UPDATE expenses SET category=?, subcategory=? WHERE id=? AND user_id=?").bind(cat, sub, id, userId).run();
 
 export const remove = (db: D1Database, userId: number, id: number, table: Table) =>
-  db.prepare(`DELETE FROM ${table} WHERE id=? AND user_id=?`).bind(id, userId).run();
+  db.prepare(`DELETE FROM ${table} WHERE id=? AND user_id=? AND COALESCE(telegram_update_id,0)>=0`).bind(id, userId).run();
 
 export const entry = (db: D1Database, userId: number, id: number, table: Table) => {
   const condition = table === "expenses" ? "kind='expense'" : table === "incomes" ? "kind='income'" : "person IS NOT NULL";
@@ -164,9 +166,10 @@ export const recent = (db: D1Database, userId: number, limit: number, order: "da
 export const undo = async (db: D1Database, userId: number, updateId: number) => {
   const [row] = (await recent(db, userId, 1, "saved")).results;
   if (!row) return null;
+  if ((row.telegram_update_id ?? 0) < 0) throw new Clarify("Edit this payment in Ours.");
   const [removed] = await db.batch([
     db.prepare(`DELETE FROM ${tableFor(row.kind)} WHERE user_id=? AND id=?
-      AND NOT EXISTS (SELECT 1 FROM receipt_jobs WHERE update_id=?) RETURNING id`).bind(userId, row.id, updateId),
+      AND COALESCE(telegram_update_id,0)>=0 AND NOT EXISTS (SELECT 1 FROM receipt_jobs WHERE update_id=?) RETURNING id`).bind(userId, row.id, updateId),
     db.prepare("INSERT OR IGNORE INTO receipt_jobs (update_id, extracted_json, completed_at) VALUES (?, '[]', datetime('now'))")
       .bind(updateId),
   ]);

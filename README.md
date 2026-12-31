@@ -42,6 +42,18 @@ Only principal is tracked. Each transfer affects cash at its own date's rate, wh
 
 In `/last`, tap an ID (E for expense, I for income, D for debt), then Edit. Reply with a date (YYYY-MM-DD) or amount. For simple loans you can also send a currency code or an amount with a currency code. Changing the repayment currency or a separately agreed credit requires deleting and re-entering the event. Corrections cannot leave a negative balance anywhere in the timeline.
 
+## Optional Ours sync
+
+Both apps work independently. To link the first Ours member to one approved EUR account, copy `wrangler.jsonc` to `wrangler.linked.jsonc` and add the service binding below.
+
+```json
+{"services": [{"binding":"OURS","service":"ours","entrypoint":"SharedExpenses"}]}
+```
+
+In Honne D1, run `INSERT INTO ours_profile VALUES (1, YOUR_TELEGRAM_ID, 'Roommate')` with your ID and roommate's name. Deploy both Workers.
+
+Use `/ours dinner 30, my share 12` or caption a photo with `/ours`. Only **Share** publishes the preview. Save a split or settle in Ours. Review roommate changes privately in Telegram. Sync runs every ten minutes and before `/cash`, `/last` and `/debts`.
+
 ## Deployment
 
 For an existing database, apply only pending migrations. For a new empty database, `schema.sql` already contains the current schema.

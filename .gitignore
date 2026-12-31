@@ -8,3 +8,4 @@ seed.sql
 *.pdf
 PLAN.md
 progress.log
+wrangler.linked.jsonc

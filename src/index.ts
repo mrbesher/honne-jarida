@@ -11,18 +11,19 @@ import { RateUnavailable } from "./fx.ts";
 import { Clarify, money, parseCents } from "./money.ts";
 import { canonicalTimeZone, isIsoDate, localDate, shiftDate } from "./time.ts";
 
-interface Env {
-  DB: D1Database;
+import { profile, sync, type Connection } from "./ours.ts";
+import { handleShare, shareCallback } from "./share.ts";
+
+interface Env extends Connection {
   BACKUP: R2Bucket;
   RECEIPT_QUEUE: Queue<Update>;
-  TG_TOKEN: string;
   TG_SECRET: string;
   HF_TOKEN: string;
 }
 
 type From = { id: number; first_name?: string; last_name?: string; username?: string };
 type Message = {
-  message_id: number; from: From; chat: { id: number }; text?: string; caption?: string;
+  message_id: number; from: From; chat: { id: number; type?: string }; text?: string; caption?: string;
   photo?: { file_id: string }[]; document?: { file_id: string; mime_type?: string };
   reply_to_message?: { message_id: number; text?: string };
 };
@@ -54,7 +55,11 @@ export default {
   },
 
   async scheduled(event: ScheduledEvent, env: Env): Promise<void> {
-    if (event.cron === "*/10 * * * *") return sweep(env);
+    if (event.cron === "*/10 * * * *") {
+      await sweep(env);
+      if (env.OURS) await sync(env);
+      return;
+    }
     await backup(env);
     await digest(env);
   },
@@ -69,12 +74,27 @@ const sweep = async (env: Env) => {
 const handle = async (u: Update, env: Env, attempt = 0) => {
   const callback = u.callback_query;
   const chat = u.message?.chat.id ?? callback?.message.chat.id;
-  if (!chat) return;
+  const origin = u.message ?? callback?.message;
+  if (!chat || (origin?.chat.type && origin.chat.type !== "private") || chat !== (callback?.from.id ?? u.message?.from.id)) return;
   const pick = callback?.data.match(/^pick:(\d+|income|cancel|keep|revert)$/);
   try {
     if (callback) {
       const user = await db.getUser(env.DB, callback.from.id);
       if (!user || user.status === "pending") return void await tg.answerCallbackQuery(env.TG_TOKEN, callback.id);
+      if (/^(ours|sync):/.test(callback.data)) {
+        if (!env.OURS || !user.timezone || (await profile(env))?.user_id !== user.id) throw new Clarify("Ours unavailable.");
+        await tg.answerCallbackQuery(env.TG_TOKEN, callback.id);
+        if (callback.data.startsWith("sync:")) {
+          const [, answer, token] = callback.data.split(":");
+          if (!token || !["yes", "no"].includes(answer)) return;
+          await sync(env, {user, token, accept: answer === "yes"});
+          await tg.deleteMessage(env.TG_TOKEN,chat,callback.message.message_id);
+        } else {
+          const id = await shareCallback({...env, OURS: env.OURS}, {...user,timezone:user.timezone}, chat, callback.message.message_id, callback.data);
+          if (id) await sync(env,undefined,id);
+        }
+        return;
+      }
       if (pick && user.timezone) {
         await tg.answerCallbackQuery(env.TG_TOKEN, callback.id);
         const today = localDate(user.timezone);
@@ -102,7 +122,7 @@ const handle = async (u: Update, env: Env, attempt = 0) => {
       : error instanceof llm.InferenceError ? "Couldn't reach the model. Try again."
       : "Couldn't finish. Check /last before retrying.");
     if (!problem) console.error(error instanceof Error ? error.name : "Update failed", u.update_id);
-    if (callback && !pick) await tg.answerCallbackQuery(env.TG_TOKEN, callback.id, message);
+    if (callback && !pick && !/^(ours|sync):/.test(callback.data)) await tg.answerCallbackQuery(env.TG_TOKEN, callback.id, message);
     else await tg.sendMessage(env.TG_TOKEN, chat, message);
     if (!problem && attempt) throw error;
   }
@@ -134,6 +154,15 @@ const onMessage = async (m: Message, env: Env, updateId: number) => {
   const capture = (entries: Extracted[]) => save(env, user, chat, updateId, entries, today);
   const input = args.join(" ");
 
+  const body = (m.text ?? m.caption ?? "").trim();
+  if (/^\/ours(?:@\w+)?(?:\s|$)/i.test(body)) {
+    if (!env.OURS || (await profile(env))?.user_id !== user.id) return reply("Ours isn't connected.");
+    if (m.document?.mime_type && !m.document.mime_type.startsWith("image/")) return reply("Send an image or text.");
+    return handleShare({...env, OURS: env.OURS},zonedUser,chat,updateId,body,m.photo?.at(-1)?.file_id ?? m.document?.file_id);
+  }
+  if (env.OURS && ["/cash","/last","/debts"].includes(cmd) && (await profile(env))?.user_id === user.id) {
+    await sync(env).catch(() => reply("Ours sync delayed."));
+  }
   const original = m.reply_to_message;
   const target = original?.text?.match(/^Edit ([EID]\d+)\n/)?.[1];
   if (original && target && m.text && !cmd.startsWith("/")) {
@@ -210,7 +239,7 @@ const onMessage = async (m: Message, env: Env, updateId: number) => {
     case "/recurring": return reply(await recurringList(env.DB, zonedUser));
     case "/why": return reply(await why(env, zonedUser, args[0]));
     case "/ask": return answerQuestion(env, zonedUser, chat, updateId, input);
-    default: return reply(help());
+    default: return reply(help() + (env.OURS && (await profile(env))?.user_id === user.id ? "\n/ours · Share a purchase" : ""));
   }
 };
 
@@ -342,7 +371,9 @@ const backup = async (env: Env) => {
     db.allExpenses(env.DB), db.allIncomes(env.DB), env.DB.prepare("SELECT * FROM debt_events ORDER BY id").all(),
     env.DB.prepare("SELECT * FROM debt_people ORDER BY user_id, person_key").all(),
   ]);
-  await env.BACKUP.put(`backup-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify({ expenses: ex, incomes: inc, debts, debtPeople }));
+  const ours = env.OURS ? (await env.DB.prepare("SELECT * FROM ours_links").all()).results : undefined;
+  const connection = await profile(env);
+  await env.BACKUP.put(`backup-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify({ expenses: ex, incomes: inc, debts, debtPeople, ours, connection }));
 };
 
 const digest = async (env: Env) => {

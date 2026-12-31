@@ -79,7 +79,7 @@ export const paymentAccounts = async (
 ) => {
   const { results } = await db.prepare(`SELECT display_name AS person, currency, SUM(change_cents) AS remaining
     FROM debt_events JOIN debt_people USING (user_id, person_key)
-    WHERE user_id=? AND date<=? AND direction=? AND ${nameFilter}
+    WHERE user_id=? AND date<=? AND direction=? AND telegram_update_id>=0 AND ${nameFilter}
     GROUP BY person_key, currency HAVING remaining>0 ORDER BY person_key, currency`)
     .bind(userId, date, collecting ? "owed_to_me" : "i_owe", padded(name))
     .all<{ person: string; currency: string; remaining: number }>();
@@ -110,6 +110,7 @@ export const resolveDebt = async (
 ): Promise<DebtEvent> => {
   const { kind, date, amount_cents: paid, currency: tender } = input;
   const person = input.person;
+  if (/\(ours\)$/i.test(person.trim())) throw new Clarify("Settle shared payments in Ours.");
   const payment = kind === "collect" || kind === "repay";
   const opening = kind === "owed" || kind === "owe";
   let currency = input.debt_currency ?? tender;

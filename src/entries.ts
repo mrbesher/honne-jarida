@@ -45,9 +45,10 @@ const describe = (e: db.Entry, ccy: string, brief = false) => {
 
 const entryKeyboard = (e: db.Entry, duplicate = false) => {
   const controls = [button(duplicate ? "Keep both" : "Done", `ok:${e.id}`)];
-  if (e.kind === "expense" || e.kind === "income" || !separateCredit(e)) controls.push(button("Edit", `edit:${code(e)}`));
+  const linked = (e.telegram_update_id ?? 0) < 0;
+  if (!linked && (e.kind === "expense" || e.kind === "income" || !separateCredit(e))) controls.push(button("Edit", `edit:${code(e)}`));
   if (e.kind === "expense") controls.push(button("Category", `cat:${e.id}`));
-  controls.push(button(duplicate ? "Delete new" : "Delete", `delete:${code(e)}`));
+  if (!linked) controls.push(button(duplicate ? "Delete new" : "Delete", `delete:${code(e)}`));
   return keyboard(controls, 4);
 };
 
@@ -237,6 +238,7 @@ export const edit = async (env: Bot, user: db.User, chat: number, update: number
     if (args[0] === "category") return prompt(env, chat, `Category for ${code(before)}`, categoryKeyboard(id));
     if (args[0] === "subcategory") return prompt(env, chat, `Subcategory for ${code(before)}`, subcategoryKeyboard(id, before.category));
   }
+  if ((before.telegram_update_id ?? 0) < 0) throw new Clarify("Edit this payment in Ours.");
   const { after, natural } = await planEdit(env.HF_TOKEN, user, before, args);
   const change = db.changeEntry(env.DB, user.id, before, after);
   if (!natural) {
