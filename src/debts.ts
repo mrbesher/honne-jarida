@@ -4,7 +4,7 @@ import type { User } from "./db.ts";
 
 const actions = {
   lend: "Lent to", borrow: "Borrowed from", collect: "Received back from", repay: "Repaid",
-  owed: "Already owed to you by", owe: "You already owe",
+  owed: "Owed to you by", owe: "You owe",
 };
 export type DebtAction = keyof typeof actions;
 type Debt = {

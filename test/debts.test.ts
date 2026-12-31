@@ -292,3 +292,33 @@ test("an unclear payment offers repayment or income, preserving the original ten
   assert.match(await send("/income 9 Taylor"), /Income/);
   assert.equal(sqlite.prepare("SELECT SUM(amount_cents) n FROM incomes").get()!.n, 1530);
 });
+
+test("opening debts use plain wording", async t => {
+  const { send } = bot(t);
+  assert.match(await send("/owe 12 Alex"), /^You owe Alex 12\.00 EUR/);
+  assert.match(await send("/owed 8 Robin"), /^Owed to you by Robin 8\.00 EUR/);
+  assert.doesNotMatch(await send("/debts Alex"), /already/i);
+});
+
+test("/last counts one Ours purchase and preserves the detailed history", async t => {
+  const { send, sqlite, choices } = bot(t);
+  sqlite.exec(`
+    INSERT INTO ours_profile VALUES(1,1,'Alex');
+    INSERT INTO ours_links(id,user_id,origin,applied) VALUES
+      (1,1,'s:one','{"label":"Groceries","total":4000,"mine":2000,"paid":0,"settled":1}'),
+      (2,1,'s:two','{"label":"Dinner","total":3000,"mine":1500,"paid":0,"settled":0}');
+    INSERT INTO debt_events(user_id,date,person,person_key,action,amount_cents,currency,base_cents,telegram_update_id,telegram_item_index) VALUES
+      (1,'2026-02-01','Alex (Ours)','alex (ours)','owe',2000,'EUR',0,-1,1),
+      (1,'2026-02-03','Alex (Ours)','alex (ours)','repay',2000,'EUR',0,-1,2),
+      (1,'2026-02-02','Alex (Ours)','alex (ours)','owe',1500,'EUR',0,-2,1);
+    INSERT INTO expenses(user_id,date,amount_cents,category,subcategory,note,telegram_update_id,telegram_item_index)
+      VALUES (1,'2026-02-03',2000,'Essentials','Groceries','Groceries · Ours',-1,3);
+  `);
+  const summary = await send("/last 2");
+  assert.match(summary, /^E1 .*Groceries −20\.00 EUR · Ours · Paid by Alex · Settled\nD3 .*Dinner · Ours · You owe Alex 15\.00 EUR$/);
+  assert.doesNotMatch(await choices()("Recently saved"), /D[12] |Repaid/);
+  assert.match(await choices()("E1"), /Groceries −20\.00 EUR/);
+  assert.match(await send("/last D2"), /Repaid Alex/);
+  assert.match(await send("/debts Alex"), /You owe Alex .*\n.*Repaid Alex/);
+  assert.equal(await send("/last",2),"No entries.");
+});

@@ -5,6 +5,7 @@ import { Clarify, currencyCode, money, parseCents, signedMoney } from "./money.t
 import { rate } from "./fx.ts";
 import type { Extracted, Income } from "./extract.ts";
 import { CATEGORIES, TAXONOMY, canonicalCategory, canonicalSubcategory, type Category } from "./taxonomy.ts";
+import type { Charge } from "./ours.ts";
 import { editSummary, planEdit } from "./edits.ts";
 
 type Bot = { DB: D1Database; TG_TOKEN: string; HF_TOKEN: string };
@@ -57,9 +58,11 @@ const prompt = async (env: Bot, chat: number, text: string, markup: object) => {
   await db.trackPrompt(env.DB, chat, reply.message_id);
 };
 
-const entryList = (rows: db.Entry[], currency: string, order?: "date" | "saved") => {
-  const text = rows.map(r => describe(r, currency, true)).join("\n");
-  const markup = keyboard(rows.map(r => button(code(r), `open:${code(r)}`)), 5);
+const line = (e: db.Entry, currency: string) => ({ text: describe(e, currency, true), ids: [code(e)] });
+
+const entryList = (rows: ReturnType<typeof line>[], order?: "date" | "saved") => {
+  const text = rows.map(r => r.text).join("\n");
+  const markup = keyboard(rows.flatMap(r => r.ids.map(id => button(id, `open:${id}`))), 5);
   if (order) {
     markup.inline_keyboard.push([order === "date"
       ? button("Recently saved", `saved:${rows.length}`)
@@ -67,6 +70,48 @@ const entryList = (rows: db.Entry[], currency: string, order?: "date" | "saved")
   }
   return { text, markup };
 };
+
+function sharedLine(e: db.Entry, charge: Charge, roommate: string, expenses: number[], currency: string) {
+  const { paid, total, mine, label, settled } = charge;
+  if (mine === null) return line(e, currency);
+  const ids = expenses.length ? expenses.map(id => "E" + id) : [code(e)];
+  const amount = settled ? mine : Math.min(paid, mine);
+  const purchase = label.replace(/\s+/g, " ").slice(0, 36) + (amount ? " −" + money(amount, currency) : "");
+  const payer = paid === 0 ? "Paid by " + roommate : paid === total ? "Paid by you" : "Both paid";
+  const status = settled ? payer + " · Settled" : paid === mine ? "Even"
+    : (paid > mine ? roommate + " owes you " : "You owe " + roommate + " ") + money(Math.abs(paid - mine), currency);
+  return { text: [ids.join("+"), e.date, purchase, "Ours", status].join(" · "), ids };
+}
+
+async function lastRows(dbConn: D1Database, user: db.User, limit: number, order: "date" | "saved") {
+  // A linked purchase has at most two expenses and two debt events. Group before
+  // limiting, and include expense IDs even when the payment happened much later.
+  const { results } = await db.recent(dbConn, user.id, limit * 4, order);
+  const links = new Set(results.map(e => -(e.telegram_update_id ?? 0)).filter(id => id > 0));
+  const shared = new Map<number, { applied: string; roommate: string; expenses: number[] }>();
+  if (links.size) {
+    const rows = await dbConn.prepare(`SELECT l.id,l.applied,p.roommate,e.id AS expense
+      FROM ours_links l JOIN ours_profile p USING(user_id)
+      LEFT JOIN expenses e ON e.user_id=l.user_id AND e.telegram_update_id=-l.id
+      WHERE l.user_id=? AND l.applied<>'null' AND l.id IN (SELECT value FROM json_each(?)) ORDER BY e.id`)
+      .bind(user.id, JSON.stringify([...links])).all<{ id: number; applied: string; roommate: string; expense: number | null }>();
+    for (const row of rows.results) {
+      if (!shared.has(row.id)) shared.set(row.id, { applied: row.applied, roommate: row.roommate, expenses: [] });
+      if (row.expense !== null) shared.get(row.id)!.expenses.push(row.expense);
+    }
+  }
+  const lines = [];
+  for (const e of results) {
+    const id = -(e.telegram_update_id ?? 0);
+    const group = shared.get(id);
+    if (!group) lines.push(line(e, user.currency));
+    else if (links.delete(id)) {
+      lines.push(sharedLine(e, JSON.parse(group.applied), group.roommate, group.expenses, user.currency));
+    }
+    if (lines.length === limit) break;
+  }
+  return lines;
+}
 
 export const showLast = async (env: Bot, user: db.User, chat: number, input: string) => {
   if (/^#?[EID]/i.test(input)) {
@@ -77,16 +122,16 @@ export const showLast = async (env: Bot, user: db.User, chat: number, input: str
   }
   const limit = Number(input || 10);
   if (!Number.isInteger(limit) || limit < 1 || limit > 30) throw new Clarify("Try /last, /last 20 or /last D1.");
-  const { results } = await db.recent(env.DB, user.id, limit);
+  const results = await lastRows(env.DB, user, limit, "date");
   if (!results.length) return tg.sendMessage(env.TG_TOKEN, chat, "No entries.");
-  const { text, markup } = entryList(results, user.currency, "date");
+  const { text, markup } = entryList(results, "date");
   return prompt(env, chat, text, markup);
 };
 
 export const showEntries = async (env: Bot, user: db.User, chat: number, rows: db.Entry[]) => {
   if (!rows.length) return tg.sendMessage(env.TG_TOKEN, chat, "No entries.");
   if (rows.length > 1) {
-    const { text, markup } = entryList(rows, user.currency);
+    const { text, markup } = entryList(rows.map(r => line(r, user.currency)));
     return prompt(env, chat, text, markup);
   }
   const [e] = rows;
@@ -268,9 +313,9 @@ export const entryAction = async (env: Bot, user: db.User, chat: number, message
   if (action === "date" || action === "saved") {
     const limit = Number(key);
     if (!Number.isInteger(limit) || limit < 1 || limit > 30) return;
-    const { results } = await db.recent(env.DB, user.id, limit, action);
+    const results = await lastRows(env.DB, user, limit, action);
     if (!results.length) throw new Clarify("No entries.");
-    const { text, markup } = entryList(results, user.currency, action);
+    const { text, markup } = entryList(results, action);
     return render(text, markup);
   }
   const { table, id } = parseCode(key);
