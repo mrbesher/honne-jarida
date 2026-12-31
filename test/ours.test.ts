@@ -20,7 +20,7 @@ test("Ours sync keeps cash, repayments, categories and approval separate", async
       settled: 0,
     },
   ];
-  const env = { DB: db, TG_TOKEN: "test", OURS: { snapshot: async () => rows, create: async () => false } };
+  const env = { DB: db, TG_TOKEN: "test", OURS: { snapshot: async () => rows, createPayment: async () => false } };
   const user = (await getUser(db, 1))!;
   const original = globalThis.fetch;
   let notices = 0;

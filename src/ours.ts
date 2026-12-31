@@ -15,7 +15,7 @@ export type Charge = {
   settled: number;
   actor: number;
 };
-type Binding = { snapshot(): Promise<Charge[]>; create(draft: Draft): Promise<boolean> };
+type Binding = { snapshot(): Promise<Charge[]>; createPayment(draft: Draft): Promise<boolean> };
 export type Connection = { DB: D1Database; TG_TOKEN: string; OURS?: Binding };
 type Link = {
   id: number;

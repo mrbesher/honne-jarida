@@ -52,7 +52,7 @@ Both apps work independently. To link the first Ours member to one approved EUR 
 
 In Honne D1, run `INSERT INTO ours_profile VALUES (1, YOUR_TELEGRAM_ID, 'Roommate')` with your ID and roommate's name. Deploy both Workers.
 
-Use `/ours dinner 30, my share 12` or caption a photo with `/ours`. Only **Share** publishes the preview. Save a split or settle in Ours. Review roommate changes privately in Telegram. Sync runs every ten minutes and before `/cash`, `/last` and `/debts`.
+Use `/ours dinner 30, my share 12` or caption a photo with `/ours`. Purchases stay open unless you say “settled” or tap **Mark settled**. Only **Share** publishes the preview. Save a split or settle in Ours. Review roommate changes privately in Telegram. Sync runs every ten minutes and before `/cash`, `/last` and `/debts`.
 
 ## Deployment
 

@@ -15,6 +15,9 @@ const purchase = {
   note: "private",
   source: "card",
   payer: 2,
+  payment: "me",
+  contribution: null as number | null,
+  settlement: null as string | null,
 };
 
 const fixture = async (t: test.TestContext) => {
@@ -26,7 +29,7 @@ const fixture = async (t: test.TestContext) => {
     TG_TOKEN: "test",
     HF_TOKEN: "test",
     OURS: {
-      create: async (draft: Draft) => {
+      createPayment: async (draft: Draft) => {
         calls.push(draft);
         return true;
       },
@@ -42,7 +45,7 @@ const fixture = async (t: test.TestContext) => {
     previews.push(text);
     return Response.json({ ok: true, result: { chat: { id: 1 }, message_id: previews.length } });
   });
-  const start = () => handleShare(env, user, 1, 7, "/ours Water 32.05, my share 60%");
+  const start = (input = "/ours Water 32.05, my share 60%") => handleShare(env, user, 1, 7, input);
   const click = (action: string) => shareCallback(env, user, 1, 1, "ours:" + action);
   return { db, sqlite, answer, previews, calls, env, user, start, click };
 };
@@ -57,7 +60,16 @@ test("only a confirmed preview shares fields and retrying an update cannot add i
   await assert.rejects(shareCallback(env, other, 2, 1, "ours:share"));
   assert.equal(await click("share"), calls[0].id);
   assert.deepEqual(calls, [
-    { id: calls[0].id, kind: "bill", label: "Water", date: "2025-01-02", total: 3205, mine: 1923 },
+    {
+      id: calls[0].id,
+      kind: "bill",
+      label: "Water",
+      date: "2025-01-02",
+      total: 3205,
+      mine: 1923,
+      paid: 3205,
+      settled: false,
+    },
   ]);
   await assert.rejects(click("share"));
   await start();
@@ -92,4 +104,42 @@ test("malformed terms or amounts never produce a share button", async (t) => {
   }
   assert.deepEqual(calls, []);
   assert.deepEqual(previews, []);
+});
+
+test("payments stay open until explicitly settled, preview changes never share", async (t) => {
+  const { start, click, previews, calls, answer } = await fixture(t);
+  Object.assign(answer, { total: 30, split: "equal", payment: "roommate", contribution: 15, settlement: "paid" });
+  await start("/ours groceries 30 euros, roommate paid 15");
+  assert.match(previews[0], /Paid · You €15.00 · Roommate €15.00/);
+  assert.match(previews[0], /Open · Even/);
+  await click("toggle:0");
+  assert.match(previews[1], /Settled/);
+  await assert.rejects(click("share:0"));
+  await click("toggle:1");
+  assert.match(previews[2], /Open · Even/);
+  assert.equal(calls.length, 0);
+  await click("toggle:0");
+  await click("share:1");
+  assert.equal(calls[0].paid, 1500);
+  assert.equal(calls[0].settled, true);
+});
+
+test("roommate covering the whole purchase and explicit settlement", async (t) => {
+  const { start, click, previews, calls, answer } = await fixture(t);
+  Object.assign(answer, { payment: "roommate", settlement: "already settled" });
+  await start("/ours Water 32.05, my share 60%, roommate paid everything, already settled");
+  assert.match(previews[0], /Paid by roommate/);
+  assert.match(previews[0], /Settled/);
+  await click("toggle:1");
+  assert.match(previews[1], /Open · You owe €19.23/);
+  await click("share:0");
+  assert.equal(calls[0].paid, 0);
+  assert.equal(calls[0].settled, false);
+});
+
+test("future or negated settlements stay open even if the model quotes settled", async (t) => {
+  const { start, previews, answer } = await fixture(t);
+  answer.settlement = "settled";
+  await start("/ours Water 32.05, will be settled tomorrow");
+  assert.match(previews[0], /Open · Roommate owes you/);
 });
